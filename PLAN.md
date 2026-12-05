@@ -5,7 +5,7 @@
 - **Name:** Producer Player
 - **Repo:** [github.com/EthanSK/producer-player](https://github.com/EthanSK/producer-player)
 - **Version:** 2.58 (two-part versioning: `x.y`)
-- **License:** PolyForm Noncommercial 1.0.0 (changed from MIT on 2026-03-26)
+- **License:** [Ethan Source-Available No-Sale Terms 1.1](LICENSE)
 - **Stack:** Electron + TypeScript monorepo (renderer: React/Vite, main: esbuild, domain: shared package, e2e: Playwright)
 - **Goal:** Desktop app for music producers to manage album track versions, ordering, mastering analysis, and export — all from a single window.
 - **Website:** GitHub Pages landing page with explainer video, screenshots, and download links.
@@ -217,7 +217,7 @@ producer-player/
 - GitHub issue templates (bug report, feature request)
 - External URL allowlist for trusted links
 - Support & Feedback card under inspector
-- PolyForm Noncommercial license (changed from MIT 2026-03-26)
+- [Current licence and earlier grants](LICENSING.md)
 - `/artifacts/` in `.gitignore`
 
 ---

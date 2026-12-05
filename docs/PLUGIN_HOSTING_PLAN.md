@@ -220,7 +220,7 @@ Renderer shows a "plugin editor" button per slot. Click → sidecar opens native
 
 - JUCE Indie: **$50/mo** (JUCE 8 pricing) for studios with < $500k revenue. Closed-source distribution allowed.
 - JUCE Personal (free) allows commercial sales only under strict conditions (revenue < $50k). Could be viable for initial v1 ship.
-- PP is closed-source (PolyForm-Noncommercial license on the app itself, but packaged binary ship), so we need at minimum JUCE Personal compliance, and Indie once meaningful revenue.
+- Producer Player is [source-available](LICENSE_STATUS.md) and ships packaged binaries. Check JUCE’s terms for the intended distribution.
 - **Decision for v1:** start on JUCE Personal, upgrade to Indie when PP revenue crosses $50k.
 
 ### 7.2 VST3 SDK

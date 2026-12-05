@@ -2,20 +2,11 @@
 
 ## Current source offer
 
-Source-available under [Apache License 2.0 with Commons Clause v1.0](LICENSE). You may use and modify the covered software, including internally at work, and redistribute it under these terms. Commons Clause restricts selling products or services whose value derives entirely or substantially from the software's functionality; it does not prohibit every commercial use. Earlier licenses and third-party rights remain in force. See [scope and release policy](LICENSING.md).
-
-The licensor is Ethan Sarif-Kattan, in his own capacity. This document does not
-assert that any company owns his rights or that he owns another contributor's rights.
-The offer combines the published Apache License 2.0 and Commons Clause License
-Condition v1.0. The legal wording is unchanged; only the Commons Clause Software,
-License and Licensor fields are completed. It is source-available, not
-OSI-approved open source or unmodified Apache 2.0.
-
-Commons Clause restricts a product or service sold for a fee or other
-consideration when its value derives entirely or substantially from this
-software's functionality. It does not prohibit every paid product using the
-code; a product with sufficiently independent added value can be allowed.
-The actual definition of Sell in LICENSE governs.
+Ethan-owned first-party material identified below is offered under the
+[Ethan Source-Available No-Sale Terms 1.1](LICENSE). These source-available terms permit internal business use,
+modification and sharing without charge under their conditions. Selling the
+covered software, charging for hosted access or including it in a paid bundle
+requires a separate written commercial licence from Ethan.
 
 ## Covered material and exclusions
 
@@ -36,6 +27,10 @@ If additional third-party material or a co-owner is found, preserve their rights
 and establish permission before applying a different license to that material.
 
 ## Earlier versions
+
+The previous [Apache 2.0 with Commons Clause v1.0 offer](LICENSES/apache-2.0-with-commons-clause-v1.0.txt)
+is preserved verbatim from [the pre-adoption source](https://github.com/EthanSK/producer-player/blob/c2c448d0ce19e916629281d5b9f0c231cee3ea00/LICENSE).
+Valid earlier permissions continue for the material they covered.
 
 On 2026-11-03, the current source offer changed from the custom Ethan
 Source-Available No-Sale Terms 1.0 to Apache License 2.0 with Commons Clause
@@ -71,14 +66,8 @@ have an independent permission for the same material.
 
 ## Published terms and provenance
 
-The legal text comes from [Apache's official license](https://www.apache.org/licenses/LICENSE-2.0.txt)
-and the [official Commons Clause v1.0 text](https://commonsclause.com/).
-[Ethan's shared licensing guide](https://github.com/EthanSK/ethan-setup/tree/main/licensing)
-keeps copies of both published texts and application instructions. This repository's
-LICENSE completes only the three Commons Clause identification fields and then
-includes Apache License 2.0 verbatim. No custom legal conditions are added.
-
-The SHA-256 of this repository's current LICENSE is
-`2758298dc3cc225ee07d0fdc9aee4fc2c2501e7f644323a3ce6e34ec482b3045`.
-The scope notes here explain existing rights and exclusions; they do not amend
-those published legal terms or establish ownership of third-party material.
+The complete, public text for this project is checked in as [LICENSE](LICENSE).
+It is copied verbatim from the private canonical repository
+`EthanSK/ethan-source-available-no-sale-terms`, tag `v1.1`, commit
+`422f7918e373e93d2b8ee9231c019cebc168ed44`. The LICENSE SHA-256 is
+`8f97e9471627b528a3f2b9e1d959c375b87637fa5d352e9f91e9b945b0740bee`.

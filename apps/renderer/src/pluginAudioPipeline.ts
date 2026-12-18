@@ -55,7 +55,7 @@ interface PendingPluginAudioTimelineBlock extends PluginAudioTimelineBlock {
  * during a natural album handoff.
  */
 export class PluginAudioOutputTimeline {
-  private readonly pending: PendingPluginAudioTimelineBlock[] = [];
+  private readonly pending: PendingPluginAudioTimelineBlock[][] = [];
   private readonly bySequence = new Map<number, PendingPluginAudioTimelineBlock>();
   private nextSequence = 1;
 
@@ -67,22 +67,23 @@ export class PluginAudioOutputTimeline {
     }
   }
 
-  enqueue(options: {
-    generation: number;
-    expectsProcessedAudio: boolean;
-    drySamples: Float32Array;
-  }): PluginAudioTimelineBlock {
-    const block: PendingPluginAudioTimelineBlock = {
-      sequence: this.nextSequence,
-      generation: options.generation,
-      expectsProcessedAudio: options.expectsProcessedAudio,
-      drySamples: options.drySamples,
-      processedSamples: null,
-    };
-    this.nextSequence += 1;
-    this.pending.push(block);
-    this.bySequence.set(block.sequence, block);
-    return block;
+  /**
+   * One callback can straddle two songs. Queue its parts together so their
+   * replies have separate deadlines by sequence but the same playback time.
+   * Found and fixed by GPT-6.3 Astra. — GPT-6.3 Astra
+   */
+  enqueue(parts: readonly Omit<PluginAudioTimelineBlock, 'sequence'>[]): PluginAudioTimelineBlock[] {
+    const blocks = parts.map((part) => {
+      const block: PendingPluginAudioTimelineBlock = {
+        ...part,
+        sequence: this.nextSequence++,
+        processedSamples: null,
+      };
+      this.bySequence.set(block.sequence, block);
+      return block;
+    });
+    this.pending.push(blocks);
+    return blocks;
   }
 
   attachProcessed(options: {
@@ -107,23 +108,18 @@ export class PluginAudioOutputTimeline {
     return this.bySequence.has(sequence);
   }
 
-  takeOutput(): PluginAudioTimelineOutput | null {
-    if (this.pending.length <= this.latencyBlocks) {
-      return null;
-    }
-    const block = this.pending.shift();
-    if (!block) return null;
-    this.bySequence.delete(block.sequence);
-    const usedProcessedAudio =
-      block.expectsProcessedAudio && block.processedSamples !== null;
-    return {
-      sequence: block.sequence,
-      generation: block.generation,
-      expectsProcessedAudio: block.expectsProcessedAudio,
-      drySamples: block.drySamples,
-      samples: usedProcessedAudio ? block.processedSamples! : block.drySamples,
-      usedProcessedAudio,
-    };
+  takeOutput(): PluginAudioTimelineOutput[] {
+    if (this.pending.length <= this.latencyBlocks) return [];
+    const parts = this.pending.shift() ?? [];
+    return parts.map((block) => {
+      this.bySequence.delete(block.sequence);
+      const processed = block.expectsProcessedAudio ? block.processedSamples : null;
+      return {
+        ...block,
+        samples: processed ?? block.drySamples,
+        usedProcessedAudio: processed !== null,
+      };
+    });
   }
 
   get queueDepth(): number {
@@ -201,6 +197,31 @@ export function applyGainInPlace(samples: Float32Array, gain: number): void {
   for (let i = 0; i < samples.length; i++) {
     samples[i] = samples[i]! * gain;
   }
+}
+
+/**
+ * The third Web Audio input travels on the same sample clock as the stereo
+ * mix. It identifies the source while Chromium fills the callback buffer.
+ * It never goes to a plug-in or the speakers. Found and fixed by GPT-6.3 Astra.
+ * — GPT-6.3 Astra
+ */
+export function splitPluginInputBySource(
+  sourceIds: Float32Array,
+  drySamples: Float32Array,
+): Array<{ sourceId: number; drySamples: Float32Array }> {
+  const parts: Array<{ sourceId: number; drySamples: Float32Array }> = [];
+  let start = 0;
+  for (let end = 1; end <= sourceIds.length; end += 1) {
+    if (end !== sourceIds.length && sourceIds[end] === sourceIds[start]) continue;
+    parts.push({
+      sourceId: sourceIds[start],
+      drySamples: start === 0 && end === sourceIds.length
+        ? drySamples
+        : drySamples.subarray(2 * start, 2 * end),
+    });
+    start = end;
+  }
+  return parts;
 }
 
 export function interleaveStereoSamples(

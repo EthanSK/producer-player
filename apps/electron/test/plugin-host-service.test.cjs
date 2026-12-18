@@ -750,6 +750,29 @@ test('reconcileTrackChain: applies persisted plugin state after loading a slot',
   assert.deepEqual(result.failed, []);
 });
 
+test('a reloaded window can recover an existing instance and its latency without loading it twice', async () => {
+  let loads = 0;
+  const child = makeFakeChild({ replies: {
+    load_plugin: (req) => {
+      loads++;
+      return { instanceId: req.params.instanceId, reportedLatencySamples: 256 };
+    },
+  } });
+  const service = new PluginHostService('/fake/path', () => child);
+  service.rememberLibrary(makeLibrary());
+  const chain = { songId: 'A', items: [
+    { instanceId: 'warm', pluginId: 'vst3:abc', enabled: true, order: 0 },
+  ] };
+  await service.reconcileTrackChain(chain);
+  const ready = [];
+  service.onInstanceLoaded((payload) => ready.push(payload));
+  await service.reconcileTrackChain(chain);
+  assert.deepEqual(ready, []);
+  await service.reconcileTrackChain(chain, { notifyExisting: true });
+  assert.deepEqual(ready, [{ instanceId: 'warm', reportedLatencySamples: 256 }]);
+  assert.equal(loads, 1);
+});
+
 test('reconcileTrackChain: empty chain unloads instances owned by that song', async () => {
   const calls = { load: [], unload: [] };
   const fake = makeFakeChild({

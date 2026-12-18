@@ -7970,7 +7970,7 @@ function registerIpcHandlers(service: FileLibraryService): void {
    *
    * Errors are logged, never thrown.
    */
-  const reconcileChainIfPossible = (chain: TrackPluginChain): Promise<void> => {
+  const reconcileChainIfPossible = (chain: TrackPluginChain, notifyExisting = false): Promise<void> => {
     if (!pluginHostService) pluginHostService = new PluginHostService(pluginHostBinary);
     ensurePluginHostForwarders(pluginHostService);
     if (!pluginHostService.isAvailable()) return Promise.resolve(); // sidecar not built yet
@@ -7982,7 +7982,7 @@ function registerIpcHandlers(service: FileLibraryService): void {
         if (userStateService) {
           service.rememberLibrary(await userStateService.getPluginLibrary());
         }
-        return service.reconcileTrackChain(chain);
+        return service.reconcileTrackChain(chain, { notifyExisting });
       })
       .then((result) => {
         if (result.failed.length > 0) {
@@ -8007,7 +8007,7 @@ function registerIpcHandlers(service: FileLibraryService): void {
       if (!userStateService) throw new Error('User state service not initialized');
       const chain = await userStateService.getTrackPluginChain(songId);
       if (options?.reconcilePlugins !== false) {
-        const reconciliation = reconcileChainIfPossible(chain);
+        const reconciliation = reconcileChainIfPossible(chain, options?.waitForPlugins);
         if (options?.waitForPlugins === true) {
           await reconciliation;
         } else {

@@ -396,6 +396,12 @@ export interface ScanProgressEvent {
 }
 export type ScanProgressListener = (event: ScanProgressEvent) => void;
 
+interface ChainReconciliationOptions {
+  sampleRate?: number;
+  blockSize?: number;
+  notifyExisting?: boolean;
+}
+
 /**
  * Plan produced by `diffChainReconciliation`. Split out so tests can
  * assert the diff logic without touching the sidecar.
@@ -928,7 +934,7 @@ export class PluginHostService {
    */
   async reconcileTrackChain(
     chain: TrackPluginChain,
-    opts: { sampleRate?: number; blockSize?: number } = {},
+    opts: ChainReconciliationOptions = {},
   ): Promise<{ loaded: string[]; unloaded: string[]; failed: Array<{ instanceId: string; error: string }> }> {
     const queued = this.reconciliationTail
       .catch(() => undefined)
@@ -942,7 +948,7 @@ export class PluginHostService {
 
   private async reconcileTrackChainNow(
     chain: TrackPluginChain,
-    opts: { sampleRate?: number; blockSize?: number } = {},
+    opts: ChainReconciliationOptions = {},
   ): Promise<{ loaded: string[]; unloaded: string[]; failed: Array<{ instanceId: string; error: string }> }> {
     // Reconciliation is per song, not a declaration of every plugin the
     // sidecar may retain. The old global diff unloaded Café Lool's Nectar as
@@ -968,6 +974,12 @@ export class PluginHostService {
     }
 
     const plan = diffChainReconciliation(ownedInstances, chain.items);
+    // A new renderer may have missed the first load event. An explicit
+    // readiness request also reports warm slots belonging to this song.
+    // Never open the plug-in or restore its preset twice. Found and fixed by GPT-6.3 Astra.
+    if (opts.notifyExisting) {
+      for (const id of plan.unchanged) this.notifyInstanceReady(id);
+    }
     const failed: Array<{ instanceId: string; error: string }> = [];
     const loadedOk: string[] = [];
     const unloadedOk: string[] = [];
@@ -990,7 +1002,7 @@ export class PluginHostService {
       }
       let loadedInThisAttempt = false;
       try {
-        const loaded = await this.loadPlugin({
+        await this.loadPlugin({
           instanceId,
           pluginPath: info.path,
           format: info.format,
@@ -1005,16 +1017,7 @@ export class PluginHostService {
         // A slot is not renderer-ready until its persisted state is restored.
         // Emitting earlier allowed playback to begin against plugin defaults
         // while set_plugin_state was still in flight.
-        for (const listener of this.instanceLoadedListeners) {
-          try {
-            listener({
-              instanceId,
-              reportedLatencySamples: loaded.reportedLatencySamples,
-            });
-          } catch (err) {
-            log.warn('[plugin-host] instance loaded listener threw', err);
-          }
-        }
+        this.notifyInstanceReady(instanceId);
         loadedOk.push(instanceId);
       } catch (err) {
         if (loadedInThisAttempt) {
@@ -1140,6 +1143,18 @@ export class PluginHostService {
     return () => {
       this.editorClosedListeners.delete(listener);
     };
+  }
+
+  private notifyInstanceReady(instanceId: string): void {
+    const reportedLatencySamples = this.instanceLatencies.get(instanceId);
+    if (reportedLatencySamples === undefined) return;
+    for (const listener of this.instanceLoadedListeners) {
+      try {
+        listener({ instanceId, reportedLatencySamples });
+      } catch (err) {
+        log.warn('[plugin-host] instance loaded listener threw', err);
+      }
+    }
   }
 
   onInstanceLoaded(listener: InstanceLoadedListener): () => void {

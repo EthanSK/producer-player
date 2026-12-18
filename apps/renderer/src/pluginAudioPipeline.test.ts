@@ -9,6 +9,7 @@ import {
   getPluginSlotOutputGain,
   interleaveStereoSamples,
   PluginAudioOutputTimeline,
+  splitPluginInputBySource,
   shouldWaitForPluginNativePrewarm,
   writeInterleavedStereoSamples,
 } from './pluginAudioPipeline';
@@ -117,23 +118,23 @@ describe('pluginAudioPipeline', () => {
 
   it('never emits a late processed block during a later callback', () => {
     const timeline = new PluginAudioOutputTimeline(2);
-    const first = timeline.enqueue({
+    const first = timeline.enqueue([{
       generation: 1,
       expectsProcessedAudio: true,
       drySamples: new Float32Array([1, 1]),
-    });
-    timeline.enqueue({
+    }])[0];
+    timeline.enqueue([{
       generation: 1,
       expectsProcessedAudio: true,
       drySamples: new Float32Array([2, 2]),
-    });
-    timeline.enqueue({
+    }]);
+    timeline.enqueue([{
       generation: 1,
       expectsProcessedAudio: true,
       drySamples: new Float32Array([3, 3]),
-    });
+    }]);
 
-    const output = timeline.takeOutput();
+    const output = timeline.takeOutput()[0];
     expect(output?.sequence).toBe(first.sequence);
     expect(output?.usedProcessedAudio).toBe(false);
     expect(Array.from(output?.samples ?? [])).toEqual([1, 1]);
@@ -146,26 +147,26 @@ describe('pluginAudioPipeline', () => {
       }),
     ).toBe(false);
 
-    timeline.enqueue({
+    timeline.enqueue([{
       generation: 1,
       expectsProcessedAudio: true,
       drySamples: new Float32Array([4, 4]),
-    });
-    expect(Array.from(timeline.takeOutput()?.samples ?? [])).toEqual([2, 2]);
+    }]);
+    expect(Array.from(timeline.takeOutput()[0]?.samples ?? [])).toEqual([2, 2]);
   });
 
   it('uses a processed reply only for its matching sequence and generation', () => {
     const timeline = new PluginAudioOutputTimeline(1);
-    const first = timeline.enqueue({
+    const first = timeline.enqueue([{
       generation: 7,
       expectsProcessedAudio: true,
       drySamples: new Float32Array([1, 1]),
-    });
-    timeline.enqueue({
+    }])[0];
+    timeline.enqueue([{
       generation: 8,
       expectsProcessedAudio: false,
       drySamples: new Float32Array([2, 2]),
-    });
+    }]);
 
     expect(
       timeline.attachProcessed({
@@ -182,7 +183,7 @@ describe('pluginAudioPipeline', () => {
       }),
     ).toBe(true);
 
-    const output = timeline.takeOutput();
+    const output = timeline.takeOutput()[0];
     expect(output?.generation).toBe(7);
     expect(output?.usedProcessedAudio).toBe(true);
     expect(Array.from(output?.samples ?? [])).toEqual([7, 7]);
@@ -190,16 +191,16 @@ describe('pluginAudioPipeline', () => {
 
   it('rejects a processed reply that cannot fill its matching output block', () => {
     const timeline = new PluginAudioOutputTimeline(1);
-    const first = timeline.enqueue({
+    const first = timeline.enqueue([{
       generation: 9,
       expectsProcessedAudio: true,
       drySamples: new Float32Array([1, 1, 1, 1]),
-    });
-    timeline.enqueue({
+    }])[0];
+    timeline.enqueue([{
       generation: 9,
       expectsProcessedAudio: true,
       drySamples: new Float32Array([2, 2, 2, 2]),
-    });
+    }]);
     expect(
       timeline.attachProcessed({
         sequence: first.sequence,
@@ -207,28 +208,62 @@ describe('pluginAudioPipeline', () => {
         samples: new Float32Array([9, 9]),
       }),
     ).toBe(false);
-    expect(Array.from(timeline.takeOutput()?.samples ?? [])).toEqual([1, 1, 1, 1]);
+    expect(Array.from(timeline.takeOutput()[0]?.samples ?? [])).toEqual([1, 1, 1, 1]);
   });
+
+  it.each([[false, true], [true, false], [true, true]])(
+    'isolates the tail and intro in one audio callback (active %s to %s)',
+    (outgoing, incoming) => {
+      const timeline = new PluginAudioOutputTimeline(2);
+      const input = new Float32Array(4096 * 2).fill(0.25);
+      input.fill(-0.5, 896 * 2);
+      const ids = new Float32Array(4096).fill(3);
+      ids.fill(4, 896);
+      const parts = splitPluginInputBySource(ids, input);
+      const blocks = timeline.enqueue(parts.map(({ sourceId, drySamples }) => ({
+        generation: sourceId,
+        expectsProcessedAudio: sourceId === 3 ? outgoing : incoming,
+        drySamples,
+      })));
+      expect(blocks.map((part) => part.drySamples.length / 2)).toEqual([896, 3200]);
+      expect(timeline.takeOutput()).toEqual([]);
+      for (const block of blocks.slice().reverse()) {
+        if (!block.expectsProcessedAudio) continue;
+        const samples = block.drySamples.map((x) => x * (block.generation === 3 ? 2 : 0.25));
+        expect(timeline.attachProcessed({ ...block, samples })).toBe(true);
+      }
+      const next = { generation: 4, expectsProcessedAudio: false, drySamples: input };
+      timeline.enqueue([next]);
+      expect(timeline.takeOutput()).toEqual([]);
+      timeline.enqueue([next]);
+      const output = timeline.takeOutput();
+      expect(output).toHaveLength(2);
+      expect(output[0].samples.every((x) => x === (outgoing ? 0.5 : 0.25))).toBe(true);
+      expect(output[1].samples.every((x) => x === (incoming ? -0.125 : -0.5))).toBe(true);
+      expect(timeline.queueDepth).toBe(2);
+      expect(blocks.some((p) => timeline.isPending(p.sequence))).toBe(false);
+    },
+  );
 
   it('keeps album handoff generations in source order', () => {
     const timeline = new PluginAudioOutputTimeline(1);
-    timeline.enqueue({
+    timeline.enqueue([{
       generation: 20,
       expectsProcessedAudio: false,
       drySamples: new Float32Array([20, 20]),
-    });
-    timeline.enqueue({
+    }]);
+    timeline.enqueue([{
       generation: 21,
       expectsProcessedAudio: true,
       drySamples: new Float32Array([21, 21]),
-    });
-    expect(timeline.takeOutput()?.generation).toBe(20);
-    timeline.enqueue({
+    }]);
+    expect(timeline.takeOutput()[0]?.generation).toBe(20);
+    timeline.enqueue([{
       generation: 21,
       expectsProcessedAudio: true,
       drySamples: new Float32Array([22, 22]),
-    });
-    expect(timeline.takeOutput()?.generation).toBe(21);
+    }]);
+    expect(timeline.takeOutput()[0]?.generation).toBe(21);
   });
 
   it('preserves the exact block count and boundary across an album handoff', () => {
@@ -240,11 +275,11 @@ describe('pluginAudioPipeline', () => {
       dry: number;
       processed?: number;
     }): void => {
-      const block = timeline.enqueue({
+      const block = timeline.enqueue([{
         generation: options.generation,
         expectsProcessedAudio: options.expectsProcessedAudio,
         drySamples: new Float32Array([options.dry, options.dry]),
-      });
+      }])[0];
       if (options.processed !== undefined) {
         timeline.attachProcessed({
           sequence: block.sequence,
@@ -252,7 +287,7 @@ describe('pluginAudioPipeline', () => {
           samples: new Float32Array([options.processed, options.processed]),
         });
       }
-      const output = timeline.takeOutput();
+      const output = timeline.takeOutput()[0];
       if (output) {
         outputs.push({
           generation: output.generation,

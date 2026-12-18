@@ -290,6 +290,8 @@ function SortablePluginPill({
       ? `${latencySamples} samples`
       : null;
   const latencyTitle = 'Plugin-reported latency in samples. 0 means this plugin reported no added delay.';
+  // A bypassed insert can stay unloaded until enabled. Found and fixed by GPT-6.3 Astra.
+  const bypassTitle = item.enabled ? undefined : 'Bypassed';
   const loadingText = editDisabled && item.enabled ? 'loading' : null;
   const inputGainLinear = getPluginSlotInputGain(item);
   const outputGainLinear = getPluginSlotOutputGain(item);
@@ -344,7 +346,7 @@ function SortablePluginPill({
         data-testid="plugin-pill-name"
         disabled={editDisabled}
         aria-label={`Open editor for ${displayName}`}
-        title={editDisabled ? 'Plugin audio is loading before the native editor can open.' : undefined}
+        title={loadingText ? 'Plugin audio is loading before the native editor can open.' : bypassTitle}
       >
         <span className="plugin-pill__label">{displayName}</span>
         {latencyText ? (
@@ -361,7 +363,7 @@ function SortablePluginPill({
           <span
             className="plugin-pill__bypass-badge"
             aria-hidden="true"
-            title="Bypassed"
+            title={bypassTitle}
           >
             ⏻
           </span>
@@ -404,7 +406,7 @@ function SortablePluginPill({
             ? `Bring plugin editor to front for ${displayName}`
             : `Open plugin editor for ${displayName}`
         }
-        title={editDisabled ? 'Plugin is loading…' : editorOpen ? 'Bring editor to front' : 'Edit plugin'}
+        title={editDisabled ? bypassTitle ?? 'Plugin is loading…' : editorOpen ? 'Bring editor to front' : 'Edit plugin'}
         data-testid="plugin-pill-edit"
         data-open={editorOpen ? 'true' : 'false'}
       >

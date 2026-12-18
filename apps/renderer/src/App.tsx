@@ -188,6 +188,7 @@ import {
   getPluginSlotOutputGain,
   interleaveStereoSamples,
   PluginAudioOutputTimeline,
+  splitPluginInputBySource,
   shouldWaitForPluginNativePrewarm,
   writeInterleavedStereoSamples,
 } from './pluginAudioPipeline';
@@ -3039,15 +3040,24 @@ function readAiEqForSong(songId: string): number[] | null {
   return null;
 }
 
-/** Persist the live EQ state for a song (debounced by caller). */
-function persistEqLiveStateForSong(songId: string, state: PersistedEqLiveState): void {
-  if (typeof window === 'undefined') return;
+/** Cache a changed curve immediately. The normal unified save owns the debounce.
+ * Found and fixed by GPT-6.3 Astra. — GPT-6.3 Astra
+ */
+function persistEqLiveStateForSong(songId: string, state: PersistedEqLiveState): boolean {
   try {
-    window.localStorage.setItem(
-      `${EQ_LIVE_STATE_PER_SONG_KEY_PREFIX}${songId}`,
-      JSON.stringify(state),
-    );
-  } catch { /* localStorage may be full */ }
+    const key = `${EQ_LIVE_STATE_PER_SONG_KEY_PREFIX}${songId}`;
+    const previous = window.localStorage.getItem(key);
+    if (!previous && !state.eqEnabled && !state.showAiEqCurve && !state.showRefDiffCurve &&
+        !state.showEqTonalBalance && state.gains.every((gain) => gain === EQ_GAIN_DEFAULT_DB)) {
+      return false;
+    }
+    const value = JSON.stringify(state);
+    if (value === previous) return false;
+    window.localStorage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Read persisted live EQ state for a song. */
@@ -4273,6 +4283,7 @@ export function App(): JSX.Element {
     processChain: [],
     generation: 0,
   });
+  const markPluginSourceRef = useRef<((route: ActivePluginAudioRoute) => void) | null>(null);
   const pluginAudioBridgeDiagnosticsRef = useRef<PluginAudioBridgeDiagnostics>(
     createPluginAudioBridgeDiagnostics(),
   );
@@ -4324,6 +4335,7 @@ export function App(): JSX.Element {
   // keys, even if `savedReferenceTracks` didn't change. See the silent-missing
   // branch in `loadReferenceTrack` and the 2026-04-18 codex review notes.
   const [perSongReferencePrunedSignal, setPerSongReferencePrunedSignal] = useState(0);
+  const [eqLiveSaveSignal, setEqLiveSaveSignal] = useState(0);
   // v3.16.0: per-song "restore reference on open" toggle. Mirrors the
   // localStorage value for the currently selected song. Rehydrated in a
   // useEffect keyed on `selectedSongId`. Default OFF for every song.
@@ -6815,6 +6827,7 @@ export function App(): JSX.Element {
     customScript,
     savedReferenceTracks,
     perSongReferencePrunedSignal,
+    eqLiveSaveSignal,
     restoreReferenceToggleSignal,
     referenceLevelMatchEnabled,
     iCloudBackupEnabled,
@@ -10929,6 +10942,7 @@ export function App(): JSX.Element {
       processChain,
       generation: previous.generation + 1,
     };
+    markPluginSourceRef.current?.(activePluginAudioRouteRef.current);
     if (processChain.length > 0) setPluginAudioBridgeEnabled(true);
     setPluginOutputStatus(processChain.length || previous.processChain.length ? 'pending' : 'inactive');
     logPlaybackEvent('plugin-audio-route-activated', {
@@ -10966,11 +10980,30 @@ export function App(): JSX.Element {
     let lastRenderedMode: PluginAudioBridgeDiagnostics['routeMode'] = 'inactive';
     let lastOutputLeft = 0;
     let lastOutputRight = 0;
-    const processor = audioContext.createScriptProcessor(
-      PLUGIN_AUDIO_PROCESSOR_BUFFER_SIZE,
-      2,
-      2,
-    );
+    // A callback can contain both the old song's tail and the new intro.
+    // Mark the source on Web Audio's own clock. The third input is control
+    // data only, isolated from the two music channels. No nodes are added
+    // to ordinary effects-off playback. Found and fixed by GPT-6.3 Astra.
+    const processor = audioContext.createScriptProcessor(PLUGIN_AUDIO_PROCESSOR_BUFFER_SIZE, 3, 2);
+    const stereoInput = audioContext.createGain();
+    stereoInput.channelCount = 2;
+    stereoInput.channelCountMode = 'explicit';
+    const splitInput = audioContext.createChannelSplitter(2);
+    const markedInput = audioContext.createChannelMerger(3);
+    const sourceMarker = audioContext.createConstantSource();
+    const sourceRoutes = new Map<number, ActivePluginAudioRoute>();
+    let sourceId = 0;
+    // Gain, order and bypass still change as one edit per callback. Only
+    // a different song needs a split inside a buffer. — GPT-6.3 Astra
+    const markSource = (next: ActivePluginAudioRoute) => {
+      if (sourceRoutes.get(sourceId)?.songId !== next.songId) {
+        sourceId += 1;
+        sourceMarker.offset.value = sourceId;
+      }
+      sourceRoutes.set(sourceId, next);
+    };
+    markSource(activePluginAudioRouteRef.current);
+    markPluginSourceRef.current = markSource;
 
     processor.onaudioprocess = (event) => {
       const frames = event.inputBuffer.length;
@@ -10990,18 +11023,6 @@ export function App(): JSX.Element {
       const routeIsActive =
         route.processChain.length > 0 &&
         route.songId === lastLoadedSongIdRef.current;
-      if (!routeModeByGeneration.has(route.generation)) {
-        songByGeneration.set(route.generation, route.songId);
-        routeModeByGeneration.set(route.generation, routeIsActive ? 'pending' : 'dry-fallback');
-        if (routeModeByGeneration.size > 12) {
-          const oldestGeneration = routeModeByGeneration.keys().next().value;
-          if (typeof oldestGeneration === 'number') {
-            routeModeByGeneration.delete(oldestGeneration);
-            songByGeneration.delete(oldestGeneration);
-          }
-        }
-      }
-
       // Preserve the outgoing tail, then stop sending quiet blocks to plugins
       // while paused. Retire a dry bridge only after the pause has drained.
       // A natural end/switch stays on one clock. Found and fixed by GPT-6.3 Astra.
@@ -11015,18 +11036,39 @@ export function App(): JSX.Element {
         setPluginOutputStatus('inactive');
         return;
       }
-      const scheduled = outputTimeline.enqueue({
-        generation: route.generation,
-        expectsProcessedAudio: routeIsActive && !idle,
-        drySamples: interleaveStereoSamples(inputL, inputR, frames),
-      });
-      const readyOutput = outputTimeline.takeOutput();
+      const parts = splitPluginInputBySource(
+        event.inputBuffer.getChannelData(2),
+        interleaveStereoSamples(inputL, inputR, frames),
+      );
+      const scheduledParts = outputTimeline.enqueue(parts.map((part) => {
+        const owner = sourceRoutes.get(part.sourceId);
+        const generation = owner?.generation ?? -1;
+        const active = !!owner?.processChain.length && (part.sourceId !== sourceId || routeIsActive);
+        if (!routeModeByGeneration.has(generation)) {
+          songByGeneration.set(generation, owner?.songId ?? '');
+          routeModeByGeneration.set(generation, active ? 'pending' : 'dry-fallback');
+          if (routeModeByGeneration.size > 12) {
+            const oldest = routeModeByGeneration.keys().next().value;
+            if (typeof oldest === 'number') {
+              routeModeByGeneration.delete(oldest);
+              songByGeneration.delete(oldest);
+            }
+          }
+        }
+        return { generation, expectsProcessedAudio: active && !idle, drySamples: part.drySamples };
+      }));
+      const readyParts = outputTimeline.takeOutput();
       const diagnostics = pluginAudioBridgeDiagnosticsRef.current;
       diagnostics.queueDepth = outputTimeline.queueDepth;
 
       outputL.fill(0);
       outputR.fill(0);
-      if (readyOutput) {
+      let outputOffset = 0;
+      for (const readyOutput of readyParts) {
+        const partFrames = readyOutput.drySamples.length / 2;
+        const partL = outputL.subarray(outputOffset, outputOffset + partFrames);
+        const partR = outputR.subarray(outputOffset, outputOffset + partFrames);
+        outputOffset += partFrames;
         const outputMatchesCurrentDiagnostics =
           readyOutput.generation === diagnostics.generation;
         let routeMode = routeModeByGeneration.get(readyOutput.generation) ?? 'dry-fallback';
@@ -11080,7 +11122,7 @@ export function App(): JSX.Element {
         const samples = useProcessedAudio
           ? readyOutput.samples
           : readyOutput.drySamples;
-        writeInterleavedStereoSamples(samples, outputL, outputR, frames);
+        writeInterleavedStereoSamples(samples, partL, partR, partFrames);
 
         // Smooth edits and failure transitions within this song, leaving an
         // album handoff sample-for-sample intact. Found and fixed by GPT-6.3 Astra.
@@ -11088,11 +11130,11 @@ export function App(): JSX.Element {
         if (lastRenderedGeneration !== null &&
             songByGeneration.get(lastRenderedGeneration) === songByGeneration.get(readyOutput.generation) &&
             ((changed && (lastRenderedWet || useProcessedAudio)) || lastRenderedWet !== useProcessedAudio)) {
-          const smoothingFrames = Math.min(128, frames);
+          const smoothingFrames = Math.min(128, partFrames);
           for (let frame = 0; frame < smoothingFrames; frame += 1) {
             const mix = (frame + 1) / smoothingFrames;
-            outputL[frame] = lastOutputLeft * (1 - mix) + (outputL[frame] ?? 0) * mix;
-            outputR[frame] = lastOutputRight * (1 - mix) + (outputR[frame] ?? 0) * mix;
+            partL[frame] = lastOutputLeft * (1 - mix) + (partL[frame] ?? 0) * mix;
+            partR[frame] = lastOutputRight * (1 - mix) + (partR[frame] ?? 0) * mix;
           }
         }
         // A first-block miss following paused silence is dry -> dry. The
@@ -11106,8 +11148,8 @@ export function App(): JSX.Element {
         }
         lastRenderedGeneration = readyOutput.generation;
         lastRenderedWet = useProcessedAudio;
-        lastOutputLeft = outputL[frames - 1] ?? lastOutputLeft;
-        lastOutputRight = outputR[frames - 1] ?? lastOutputRight;
+        lastOutputLeft = partL[partFrames - 1] ?? lastOutputLeft;
+        lastOutputRight = partR[partFrames - 1] ?? lastOutputRight;
         if (outputMatchesCurrentDiagnostics) {
           if (useProcessedAudio) diagnostics.wetOutputBlocks += 1;
           else diagnostics.dryOutputBlocks += 1;
@@ -11115,107 +11157,132 @@ export function App(): JSX.Element {
         }
       }
 
-      const currentRouteMode = routeModeByGeneration.get(route.generation);
-      if (!scheduled.expectsProcessedAudio || currentRouteMode === 'dry-fallback') return;
-      if (pendingBlocks >= 4) {
-        routeModeByGeneration.set(route.generation, 'dry-fallback');
-        diagnostics.routeMode = 'dry-fallback';
-        diagnostics.deadlineMisses += 1;
-        setPluginOutputStatus('dry-fallback');
-        logPlaybackEvent('plugin-audio-output-overrun-bypassed', {
-          generation: route.generation,
-          sequence: scheduled.sequence,
-          pendingBlocks,
-          queueDepth: outputTimeline.queueDepth,
-        });
-        return;
-      }
-      const submittedGeneration = route.generation;
-      const submittedSequence = scheduled.sequence;
-      const submittedChain = route.processChain;
-      const bufferBase64 = float32InterleavedToBase64(
-        scheduled.drySamples,
-      );
-      const submittedAt = performance.now();
-      pendingBlocks += 1;
-      diagnostics.submittedBlocks += 1;
-      diagnostics.routeMode = currentRouteMode === 'wet' ? 'wet' : 'pending';
-      processingTail = processingTail
-        .then(() => {
-          if (
-            pluginProcessorStopped ||
-            !outputTimeline.isPending(submittedSequence) ||
-            routeModeByGeneration.get(submittedGeneration) === 'dry-fallback'
-          ) {
-            return null;
+      for (let index = 0; index < scheduledParts.length; index += 1) {
+        const scheduled = scheduledParts[index];
+        const submittedGeneration = scheduled.generation;
+        const submittedChain = sourceRoutes.get(parts[index].sourceId)?.processChain;
+        const currentRouteMode = routeModeByGeneration.get(submittedGeneration);
+        if (!scheduled.expectsProcessedAudio || !submittedChain || currentRouteMode === 'dry-fallback') continue;
+        if (pendingBlocks >= 4) {
+          routeModeByGeneration.set(submittedGeneration, 'dry-fallback');
+          if (submittedGeneration === diagnostics.generation) {
+            diagnostics.routeMode = 'dry-fallback';
+            diagnostics.deadlineMisses += 1;
+            setPluginOutputStatus('dry-fallback');
           }
-          return window.producerPlayer.processPluginAudioBlock({
-            chain: submittedChain,
-            bufferBase64,
-            frames,
-            channels: 2,
-            sampleRate: audioContext.sampleRate,
-            blockSize: frames,
-          });
-        })
-        .then((result) => {
-          if (
-            !result ||
-            pluginProcessorStopped ||
-            result.processedSlots !== submittedChain.length ||
-            !result.bufferBase64
-          ) {
-            return;
-          }
-          const processed = base64ToFloat32Interleaved(result.bufferBase64);
-          const roundTripMs = Math.max(0, performance.now() - submittedAt);
-          // Finish in-flight samples for the outgoing route. The timeline alone
-          // owns the deadline and validates sequence + generation. — GPT-6.3 Astra
-          const attached = outputTimeline.attachProcessed({
-            sequence: submittedSequence,
+          logPlaybackEvent('plugin-audio-output-overrun-bypassed', {
             generation: submittedGeneration,
-            samples: processed,
+            sequence: scheduled.sequence,
+            pendingBlocks,
+            queueDepth: outputTimeline.queueDepth,
           });
-          const currentDiagnostics = pluginAudioBridgeDiagnosticsRef.current;
-          if (currentDiagnostics.generation !== submittedGeneration) return;
-          currentDiagnostics.processedReplies += 1;
-          currentDiagnostics.lastRoundTripMs = roundTripMs;
-          currentDiagnostics.maximumRoundTripMs = Math.max(
-            currentDiagnostics.maximumRoundTripMs,
-            roundTripMs,
-          );
-          if (!attached) {
-            currentDiagnostics.lateRepliesDiscarded += 1;
-            if (currentDiagnostics.lateRepliesDiscarded === 1) {
-              logPlaybackEvent('plugin-audio-output-late-reply-discarded', {
-                generation: submittedGeneration,
-                sequence: submittedSequence,
-                roundTripMs,
-                queueDepth: outputTimeline.queueDepth,
-              });
+          continue;
+        }
+        const submittedSequence = scheduled.sequence;
+        const bufferBase64 = float32InterleavedToBase64(
+          scheduled.drySamples,
+        );
+        const submittedAt = performance.now();
+        pendingBlocks += 1;
+        if (diagnostics.generation === submittedGeneration) {
+          diagnostics.submittedBlocks += 1;
+          diagnostics.routeMode = currentRouteMode === 'wet' ? 'wet' : 'pending';
+        }
+        processingTail = processingTail
+          .then(() => {
+            if (
+              pluginProcessorStopped ||
+              !outputTimeline.isPending(submittedSequence) ||
+              routeModeByGeneration.get(submittedGeneration) === 'dry-fallback'
+            ) {
+              return null;
             }
-          }
-        })
-        .catch((err) => {
-          const now = Date.now();
-          if (now - lastProcessErrorLogAt > 5000) {
-            lastProcessErrorLogAt = now;
-            void window.producerPlayer.rendererLog(
-              'error',
-              '[plugin-chain] audio process block failed',
-              { error: String(err) },
+            return window.producerPlayer.processPluginAudioBlock({
+              chain: submittedChain,
+              bufferBase64,
+              frames: scheduled.drySamples.length / 2,
+              channels: 2,
+              sampleRate: audioContext.sampleRate,
+              blockSize: frames,
+            });
+          })
+          .then((result) => {
+            if (
+              !result ||
+              pluginProcessorStopped ||
+              result.processedSlots !== submittedChain.length ||
+              !result.bufferBase64
+            ) {
+              return;
+            }
+            const processed = base64ToFloat32Interleaved(result.bufferBase64);
+            const roundTripMs = Math.max(0, performance.now() - submittedAt);
+            // Finish in-flight samples for the outgoing route. The timeline alone
+            // owns the deadline and validates sequence + generation. — GPT-6.3 Astra
+            const attached = outputTimeline.attachProcessed({
+              sequence: submittedSequence,
+              generation: submittedGeneration,
+              samples: processed,
+            });
+            const currentDiagnostics = pluginAudioBridgeDiagnosticsRef.current;
+            if (currentDiagnostics.generation !== submittedGeneration) return;
+            currentDiagnostics.processedReplies += 1;
+            currentDiagnostics.lastRoundTripMs = roundTripMs;
+            currentDiagnostics.maximumRoundTripMs = Math.max(
+              currentDiagnostics.maximumRoundTripMs,
+              roundTripMs,
             );
-          }
-        })
-        .finally(() => {
-          pendingBlocks = Math.max(0, pendingBlocks - 1);
-        });
+            if (!attached) {
+              currentDiagnostics.lateRepliesDiscarded += 1;
+              if (currentDiagnostics.lateRepliesDiscarded === 1) {
+                logPlaybackEvent('plugin-audio-output-late-reply-discarded', {
+                  generation: submittedGeneration,
+                  sequence: submittedSequence,
+                  roundTripMs,
+                  queueDepth: outputTimeline.queueDepth,
+                });
+              }
+            }
+          })
+          .catch((err) => {
+            const now = Date.now();
+            if (now - lastProcessErrorLogAt > 5000) {
+              lastProcessErrorLogAt = now;
+              void window.producerPlayer.rendererLog(
+                'error',
+                '[plugin-chain] audio process block failed',
+                { error: String(err) },
+              );
+            }
+          })
+          .finally(() => {
+            pendingBlocks = Math.max(0, pendingBlocks - 1);
+          });
+      }
+      // The input is ordered. Once a marker arrives, older sources can
+      // only have in-flight replies, owned by the timeline. — GPT-6.3 Astra
+      if (sourceRoutes.size > 1) {
+        const newest = parts[parts.length - 1].sourceId;
+        for (const id of sourceRoutes.keys()) if (id < newest) sourceRoutes.delete(id);
+      }
     };
 
-    transformGainNode.connect(processor);
+    transformGainNode.connect(stereoInput);
+    stereoInput.connect(splitInput);
+    splitInput.connect(markedInput, 0, 0);
+    splitInput.connect(markedInput, 1, 1);
+    sourceMarker.connect(markedInput, 0, 2);
+    markedInput.connect(processor);
+    sourceMarker.start();
     pluginAudioProcessorRef.current = processor;
     return () => {
       pluginProcessorStopped = true;
+      markPluginSourceRef.current = null;
+      sourceMarker.stop();
+      sourceMarker.disconnect();
+      stereoInput.disconnect();
+      splitInput.disconnect();
+      markedInput.disconnect();
       pluginAudioBridgeDiagnosticsRef.current.queueDepth = 0;
       processor.onaudioprocess = null;
       processor.disconnect();
@@ -16283,10 +16350,10 @@ export function App(): JSX.Element {
   // A single click only browses. Keep EQ and its save key with the song
   // on the transport. Found and fixed by GPT-6.3 Astra.
   const eqSongId = selectedPlaybackSongId ?? selectedSongId;
-  const autoLoadEqLiveSongIdRef = useRef<string | null>(null);
+  const [loadedEqSongId, setLoadedEqSongId] = useState<string | null>(null);
   useEffect(() => {
-    if (!eqSongId || eqSongId === autoLoadEqLiveSongIdRef.current) return;
-    autoLoadEqLiveSongIdRef.current = eqSongId;
+    if (!unifiedStateReady || !eqSongId) return;
+    setLoadedEqSongId(eqSongId);
 
     const stored = readEqLiveStateForSong(eqSongId);
     if (stored) {
@@ -16305,6 +16372,7 @@ export function App(): JSX.Element {
       // Reset to defaults for songs without saved EQ state
       setEqBandGains(FREQUENCY_BANDS.map(() => EQ_GAIN_DEFAULT_DB));
       setEqEnabled(false);
+      setShowAiEqCurve(false);
       setShowRefDiffCurve(false);
       setShowEqTonalBalance(false);
       mixEqStateRef.current = {
@@ -16312,27 +16380,23 @@ export function App(): JSX.Element {
         gains: FREQUENCY_BANDS.map(() => EQ_GAIN_DEFAULT_DB),
       };
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [eqSongId]);
+  }, [eqSongId, unifiedStateReady]);
 
-  // Auto-save live EQ state per-song (debounced 500ms)
-  const eqLiveSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Keep the mix curve when EQ is off, even if no other setting changes.
+  // On a song change, wait for its own gains before saving. A reference
+  // audition must never overwrite the mix. Found and fixed by GPT-6.3 Astra.
   useEffect(() => {
-    if (!eqSongId) return;
-    if (eqLiveSaveTimerRef.current) clearTimeout(eqLiveSaveTimerRef.current);
-    eqLiveSaveTimerRef.current = setTimeout(() => {
-      persistEqLiveStateForSong(eqSongId, {
-        gains: [...eqBandGains],
-        eqEnabled,
-        showAiEqCurve,
-        showRefDiffCurve,
-        showEqTonalBalance,
-      });
-    }, 500);
-    return () => {
-      if (eqLiveSaveTimerRef.current) clearTimeout(eqLiveSaveTimerRef.current);
-    };
-  }, [eqSongId, eqBandGains, eqEnabled, showAiEqCurve, showRefDiffCurve, showEqTonalBalance]);
+    if (!eqSongId || loadedEqSongId !== eqSongId || playbackPreviewMode !== 'mix') return;
+    const changed = persistEqLiveStateForSong(eqSongId, {
+      gains: eqBandGains,
+      eqEnabled,
+      showAiEqCurve,
+      showRefDiffCurve,
+      showEqTonalBalance,
+    });
+    if (changed) setEqLiveSaveSignal((n) => n + 1);
+  }, [eqSongId, loadedEqSongId, playbackPreviewMode, eqBandGains, eqEnabled,
+    showAiEqCurve, showRefDiffCurve, showEqTonalBalance]);
 
   function handleReferencePreviewModeChange(nextMode: 'mix' | 'reference'): void {
     if (nextMode === 'reference' && !referenceTrack) {

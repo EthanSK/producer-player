@@ -28,7 +28,7 @@ import {
  * scriptable fake child (hermetic, no binary).
  */
 
-async function writeTestWav(filePath: string, durationMs = 3_000): Promise<void> {
+async function writeTestWav(filePath: string, durationMs = 3_000, polarity = 0): Promise<void> {
   const sampleRate = 44_100;
   const frequencyHz = 440;
   const sampleCount = Math.floor((sampleRate * durationMs) / 1000);
@@ -58,7 +58,7 @@ async function writeTestWav(filePath: string, durationMs = 3_000): Promise<void>
 
   for (let index = 0; index < sampleCount; index += 1) {
     const sample = Math.sin((2 * Math.PI * frequencyHz * index) / sampleRate);
-    const value = Math.max(-1, Math.min(1, sample)) * 0.38;
+    const value = polarity ? polarity * (0.25 + sample * 0.1) : sample * 0.38;
     buffer.writeInt16LE(Math.floor(value * 32767), offset);
     offset += 2;
   }
@@ -255,7 +255,7 @@ test.describe('Plugin audio routing invariants @smoke', () => {
 // A zero or repeated block in the queued music fails even if all UI labels pass.
 // — GPT-6.3 Astra
 type ProbeWindow = Window & {
-  probe: { nodes: number; levels: number[]; mic: number; mismatches: number };
+  probe: { nodes: number; levels: number[]; mic: number; mismatches: number; outgoing: number; incoming: number; wrongSong: number };
   producerPlayer: {
     linkFolder: (path: string) => Promise<void>;
     getEnvironment: () => Promise<{ pluginHostAvailable: boolean }>;
@@ -278,10 +278,11 @@ type SimulatedHost = typeof globalThis & {
 async function withAudioProbe(
   exercise: (app: Awaited<ReturnType<typeof launchProducerPlayer>>) => Promise<void>,
   available = true,
+  boundaryTest = false,
 ): Promise<void> {
   const dirs = await createE2ETestDirectories('plugin-music');
-  await writeTestWav(path.join(dirs.fixtureDirectory, 'Music A v1.wav'), 50_000);
-  await writeTestWav(path.join(dirs.fixtureDirectory, 'Music B v1.wav'));
+  await writeTestWav(path.join(dirs.fixtureDirectory, 'Music A v1.wav'), boundaryTest ? 2513 : 50_000, boundaryTest ? 1 : 0);
+  await writeTestWav(path.join(dirs.fixtureDirectory, 'Music B v1.wav'), 3_000, boundaryTest ? -1 : 0);
   const app = await launchProducerPlayer(dirs.userDataDirectory);
   const { electronApp, page } = app;
   try {
@@ -309,9 +310,9 @@ async function withAudioProbe(
         return { ...request, processedSlots: request.chain.length, bufferBase64: data.toString('base64') };
       });
     }, { ...environment, pluginHostAvailable: available });
-    await page.addInitScript(() => {
+    await page.addInitScript((checkBoundary) => {
       const win = window as unknown as ProbeWindow;
-      win.probe = { nodes: 0, levels: [], mic: 0, mismatches: 0 };
+      win.probe = { nodes: 0, levels: [], mic: 0, mismatches: 0, outgoing: 0, incoming: 0, wrongSong: 0 };
       navigator.mediaDevices.getUserMedia = async () => {
         win.probe.mic += 1;
         throw new Error('Unexpected microphone request');
@@ -328,6 +329,21 @@ async function withAudioProbe(
           if (queued.length <= 2) return;
           const source = queued.shift()!;
           const output = event.outputBuffer.getChannelData(0);
+          if (checkBoundary) {
+            // The sign identifies each song independently of callback timing and
+            // of the app's own routing logic. Only A has a half-gain insert.
+            // Found and fixed by GPT-6.3 Astra.
+            const right = event.outputBuffer.getChannelData(1);
+            for (let frame = 0; frame < source.length; frame++) {
+              const value = source[frame];
+              if (Math.abs(value) < 0.05) continue;
+              if (value > 0) win.probe.outgoing++;
+              else win.probe.incoming++;
+              const expected = value > 0 ? value * 0.5 : value;
+              if (output[frame] !== expected || right[frame] !== expected) win.probe.wrongSong++;
+            }
+            return;
+          }
           let energy = 0, cross = 0;
           // Exclude the bounded smoothing ramp on deliberate gain changes.
           for (let i = 128; i < source.length; i++) {
@@ -343,7 +359,7 @@ async function withAudioProbe(
         }));
         return node;
       };
-    });
+    }, boundaryTest);
     await suppressAgentPanelOnboarding(page);
     await page.evaluate((p) => (window as unknown as ProbeWindow).producerPlayer.linkFolder(p), dirs.fixtureDirectory);
     await expect(page.getByTestId('main-list-row')).toHaveCount(2);
@@ -451,11 +467,79 @@ test('live plugin output follows bypass, gains, order, browsing, a missed deadli
   });
 });
 
+for (const first of ['A', 'B']) {
+  test(`autoplay keeps each song's samples on its own plugin chain starting with ${first}`, async () => {
+    await withAudioProbe(async (app) => {
+      const { page } = app;
+      const id = await addSlot(app);
+      await loaded(app, id);
+      await expect(page.getByTestId('plugin-chain-strip-fullscreen').getByTestId('plugin-pill-edit')).toBeEnabled();
+      await page.keyboard.press('Escape');
+      await page.evaluate(async (start) => {
+        const api = (window as unknown as { producerPlayer: {
+          getLibrarySnapshot(): Promise<{ songs: Array<{ id: string; title: string }> }>;
+          reorderSongs(ids: string[]): Promise<void>;
+        } }).producerPlayer;
+        const { songs } = await api.getLibrarySnapshot();
+        const ordered = songs.slice().sort((a, b) => a.title.localeCompare(b.title));
+        if (start === 'B') ordered.reverse();
+        await api.reorderSongs(ordered.map((song) => song.id));
+      }, first);
+      await expect(page.getByTestId('main-list-row').first()).toContainText('Music ' + first);
+      await page.getByTestId('main-list-row').first().click();
+      await page.getByTestId('inspector-version-row').first().getByRole('button', { name: 'Cue' }).click();
+      await expect(page.getByTestId('player-track-name')).toContainText('Music ' + first);
+      await page.getByTestId('player-play-toggle').click();
+      await page.waitForFunction(() => {
+        const probe = (window as unknown as ProbeWindow).probe;
+        return probe.outgoing > 24000 && probe.incoming > 24000;
+      }, null, { timeout: 12_000 });
+      const probe = await page.evaluate(() => (window as unknown as ProbeWindow).probe);
+      expect(probe.wrongSong).toBe(0);
+      expect(probe.nodes).toBe(1);
+    }, true, true);
+  });
+}
+
+test('remembers an EQ edit on its own without turning EQ back on', async () => {
+  await withAudioProbe(async ({ page }) => {
+    const mid = page.getByTestId('eq-band-slider-3').locator('.eq-slider-track');
+    const toggle = page.getByTestId('eq-toggle');
+    const savedMid = () => page.evaluate(async () => {
+      const api = (window as unknown as { producerPlayer: {
+        getUserState(): Promise<{ eqLiveStates: Record<string, { gains: number[] }> }>;
+      } }).producerPlayer;
+      return Object.values((await api.getUserState()).eqLiveStates).some((state) => state.gains[3] < -3);
+    });
+    await expect(toggle).toHaveText('EQ Off');
+    await toggle.click();
+    await mid.scrollIntoViewIfNeeded();
+    const bounds = await mid.boundingBox();
+    if (!bounds) throw new Error('Missing EQ slider');
+    await mid.click({ position: { x: bounds.width / 4, y: bounds.height / 2 } });
+    const adjusted = await mid.getAttribute('title');
+    if (!adjusted) throw new Error('Missing mid gain');
+    expect(adjusted).toMatch(/Mid: -/);
+    await expect.poll(savedMid).toBe(true);
+    await page.reload();
+    await expect(page.getByTestId('main-list-row')).toHaveCount(2);
+    await page.getByTestId('main-list-row').filter({ hasText: 'Music A' }).click();
+    await page.getByTestId('inspector-version-row').first().getByRole('button', { name: 'Cue' }).click();
+    await page.getByTestId('analysis-expand-button').click();
+    await expect(toggle).toHaveText('EQ Off');
+    await expect(mid).toHaveAttribute('title', adjusted);
+  });
+});
+
 test('bypassed plugins add no queue and Side remains visible until stereo is restored', async () => {
   await withAudioProbe(async (app) => {
     const { page } = app;
     const id = await addSlot(app);
     await page.getByTestId('plugin-chain-strip-fullscreen').getByTestId('plugin-pill-toggle').click();
+    const cold = page.getByTestId('plugin-chain-strip-fullscreen');
+    for (const control of ['plugin-pill-edit', 'plugin-pill-name']) {
+      await expect(cold.getByTestId(control)).toHaveAttribute('title', 'Bypassed');
+    }
     await loaded(app, id);
     await page.getByTestId('mid-side-mode-side').click();
     await page.keyboard.press('Escape');

@@ -10,6 +10,8 @@
   --accent-strong: #3d8dff;
   --success: #5fd28f;
   --danger: #ff7d7d;
+  --platform-preview-right: 224px;
+  --platform-preview-size: 46px;
   /*
    * Reference-track color palette. Used whenever the A/B toggle is in
    * "reference" mode to give the user unmistakable visual feedback that
@@ -1934,10 +1936,10 @@ button.analysis-overlay-skip-button.analysis-overlay-skip-button-small:hover {
   --platform-accent: var(--accent);
   position: fixed;
   bottom: 16px;
-  right: 224px;
+  right: var(--platform-preview-right);
   z-index: 905;
-  width: 46px;
-  height: 46px;
+  width: var(--platform-preview-size);
+  height: var(--platform-preview-size);
 }
 
 .floating-platform-preview-toggle {
@@ -8073,6 +8075,13 @@ button.reference-action.active {
     display: flex;
   }
 
+  /* With the inspector in a drawer, the floating controls sit over the
+     player. Leave room up to the outer edge of the preview button so a
+     seek can't change the listening level. Found and fixed by GPT-6.3 Astra. */
+  .player-scrubber-row {
+    margin-right: calc(var(--platform-preview-right) + var(--platform-preview-size));
+  }
+
   .inspector-drawer {
     position: fixed;
     top: 10px;
@@ -8097,6 +8106,14 @@ button.reference-action.active {
     inset: 0;
     background: rgba(0, 0, 0, 0);
     z-index: 910;
+  }
+}
+
+/* On smaller screens keep the full seek range above the buttons. */
+@media (max-width: 960px) {
+  .player-scrubber-row {
+    margin-right: 0;
+    margin-bottom: calc(var(--platform-preview-size) + 12px);
   }
 }
 

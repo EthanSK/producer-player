@@ -45,7 +45,11 @@ describe('floating trigger slots — regression pin v3.212', () => {
   });
 
   it('floating-platform-preview-indicator is pinned at right:224px (narrow + wide)', () => {
-    expect(styles).toMatch(/\.floating-platform-preview-indicator\s*\{[^}]*right:\s*224px/);
+    // The seek bar shares the floating button's offset. Require the same
+    // 224px pin and reject any narrower or wider override. — GPT-6.3 Astra
+    expect(Array.from(styles.matchAll(/--platform-preview-right:\s*([^;]+);/g), m => m[1]))
+      .toEqual(['224px']);
+    expect(styles).toMatch(/\.floating-platform-preview-indicator\s*\{[^}]*\sright:\s*var\(--platform-preview-right\)/);
   });
 
   it('no wide-viewport @media block contains a .version-switcher-trigger right:120px rule (collides with song switcher)', () => {

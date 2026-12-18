@@ -4,7 +4,12 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { launchProducerPlayer } from './helpers/electron-app';
+import {
+  cleanupE2ETestDirectories,
+  createE2ETestDirectories,
+  launchProducerPlayer,
+  suppressAgentPanelOnboarding,
+} from './helpers/electron-app';
 
 function hasFfmpeg(): boolean {
   const check = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' });
@@ -2586,6 +2591,51 @@ test.describe('playback runtime deep dive', () => {
       await electronApp.close();
       await fs.rm(fixtureDirectory, { recursive: true, force: true });
       await fs.rm(userDataDirectory, { recursive: true, force: true });
+    }
+  });
+
+  test('floating buttons cannot intercept clicks on the player scrubber', async () => {
+    const dirs = await createE2ETestDirectories('scrubber-hit-area');
+    const { electronApp, page } = await launchProducerPlayer(dirs.userDataDirectory);
+    try {
+      await runFfmpeg(['-y', '-f', 'lavfi', '-i', 'sine=frequency=330:duration=10',
+        '-c:a', 'pcm_s16le', path.join(dirs.fixtureDirectory, 'Scrub v1.wav')]);
+      await suppressAgentPanelOnboarding(page);
+      await linkFixtureFolder(page, dirs.fixtureDirectory);
+      await page.getByTestId('main-list-row').first().click();
+      await page.getByTestId('inspector-version-row').first().getByRole('button', { name: 'Cue' }).click();
+      const scrubber = page.getByTestId('player-scrubber');
+      await expect(scrubber).toBeEnabled();
+      await expect(page.getByTestId('floating-platform-preview-indicator')).toBeVisible();
+      // A visible range can still be covered by normalization or another
+      // floating button. Check hit targets along the whole track. — GPT-6.3 Astra
+      for (const width of [720, 960, 961, 1024, 1280, 1281, 1400]) {
+        await electronApp.evaluate(({ BrowserWindow }, w) => {
+          BrowserWindow.getAllWindows()[0].setContentSize(w, 720);
+        }, width);
+        await expect.poll(() => page.evaluate(() => innerWidth)).toBe(width);
+        await expect(page.getByTestId('floating-platform-preview-indicator').locator('..'))
+          .toHaveCSS('right', '224px');
+        await expect.poll(() => scrubber.evaluate((input) => {
+          const rect = input.getBoundingClientRect();
+          const y = rect.top + rect.height / 2;
+          if (rect.width < 200) return false;
+          for (let x = rect.left + 1; x < rect.right - 1; x += 2) {
+            if (document.elementFromPoint(x, y) !== input) return false;
+          }
+          return true;
+        }), { message: `Scrubber must receive clicks at ${width}px` }).toBe(true);
+        if (width === 1024) {
+          const box = await scrubber.boundingBox();
+          if (!box) throw new Error('Scrubber missing');
+          await scrubber.click({ position: { x: box.width * 0.7, y: box.height / 2 } });
+          await expect.poll(async () => Number(await scrubber.inputValue())).toBeGreaterThan(6);
+          await expect(page.getByTestId('floating-platform-preview-indicator')).toHaveAttribute('aria-pressed', 'false');
+        }
+      }
+    } finally {
+      await electronApp.close();
+      await cleanupE2ETestDirectories(dirs);
     }
   });
 

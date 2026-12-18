@@ -103,12 +103,12 @@ function summarizeMs(values: number[]): {
 
 async function writeDeterministicWav(
   filePath: string,
-  options: { durationMs: number; frequencyHz: number; sampleRate?: number }
+  options: { durationMs: number; frequencyHz: number; sampleRate?: number; marker?: { i: number; frames: number } }
 ): Promise<void> {
   const sampleRate = options.sampleRate ?? SAMPLE_RATE;
-  const sampleCount = Math.floor((sampleRate * options.durationMs) / 1000);
-  const channels = 1;
-  const bitsPerSample = 16;
+  const sampleCount = options.marker?.frames ?? Math.floor((sampleRate * options.durationMs) / 1000);
+  const channels = options.marker ? 2 : 1;
+  const bitsPerSample = options.marker ? 24 : 16;
   const blockAlign = (channels * bitsPerSample) / 8;
   const byteRate = sampleRate * blockAlign;
   const dataSize = sampleCount * blockAlign;
@@ -143,6 +143,13 @@ async function writeDeterministicWav(
   offset += 4;
 
   for (let index = 0; index < sampleCount; index += 1) {
+    if (options.marker) {
+      const value = index >= 501 && index < 718 ? 0 : (options.marker.i + 1) * 524288 + index;
+      buffer.writeIntLE(value, offset, 3);
+      buffer.writeIntLE(-value, offset + 3, 3);
+      offset += blockAlign;
+      continue;
+    }
     const sample = Math.sin((2 * Math.PI * options.frequencyHz * index) / sampleRate);
     const value = Math.max(-1, Math.min(1, sample)) * 0.36;
     buffer.writeInt16LE(Math.floor(value * 32767), offset);
@@ -328,6 +335,115 @@ function measureTransitions(
     ];
   });
 }
+
+// The "playing" event and the analyser can both report success while the
+// speakers would still be between songs. Measure every frame after volume.
+// Found and fixed by GPT-6.3 Astra. — GPT-6.3 Astra
+test('clean album preserves every frame and only the authored silence', async () => {
+  const dirs = await createE2ETestDirectories('producer-player-exact-album');
+  const { electronApp, page } = await launchProducerPlayer(dirs.userDataDirectory);
+  try {
+    await page.addInitScript(() => {
+      const connect = AudioNode.prototype.connect;
+      AudioNode.prototype.connect = function (this: AudioNode, ...args: unknown[]) {
+        if (args[0] === this.context.destination) {
+          Object.assign(window, { albumOutput: this });
+        }
+        return Reflect.apply(connect, this, args);
+      } as typeof connect;
+    });
+    await page.reload();
+    await page.waitForFunction(() => 'albumOutput' in window);
+    const rate = await page.evaluate(() =>
+      (window as unknown as { albumOutput: AudioNode }).albumOutput.context.sampleRate);
+    // Odd lengths force all four joins inside a rendering quantum. Each
+    // channel identifies both the song and its exact position within it. — GPT-6.3 Astra
+    const frames = Math.floor(rate * 1.7) + 13;
+    const names = ['Amber', 'Cobalt', 'Indigo', 'Lime', 'Silver'];
+    for (const [i, title] of names.entries()) {
+      await writeDeterministicWav(path.join(dirs.fixtureDirectory, title + ' v1.wav'), {
+        sampleRate: rate, durationMs: 1700, frequencyHz: 440, marker: { i, frames },
+      });
+    }
+    await linkFixtureFolder(page, dirs.fixtureDirectory);
+    const rows = page.getByTestId('main-list-row-title');
+    await expect(rows).toHaveCount(names.length);
+    const titles = (await rows.allTextContents()).map((s) => s.trim());
+    await cueSongVersion(page, titles[0], titles[0] + ' v1.wav');
+    await page.waitForFunction(() =>
+      (window as unknown as { __producerPlayerGetPlaybackHandoffState: () => HandoffState })
+        .__producerPlayerGetPlaybackHandoffState().playbackSourceReady);
+    const order = titles.map((title) => names.indexOf(title));
+    await page.evaluate(async ({ order, frames }) => {
+      const output = (window as unknown as { albumOutput: AudioNode }).albumOutput;
+      const code = `
+        class AlbumCheck extends AudioWorkletProcessor {
+          n = 0; wrong = 0; first = -1; examples = []; clock = 0; jumps = []; done = false;
+          process([channels, reference]) {
+            if (this.done || !channels[1]) return true;
+            const tick = Math.round(reference[0]?.[0] * 65536);
+            if (this.n && tick !== this.clock && this.jumps.length < 4) {
+              this.jumps.push([this.n, this.clock, tick]);
+            }
+            this.clock = (tick + channels[0].length) % 65536;
+            const order = ${JSON.stringify(order)}, frames = ${frames};
+            for (let i = 0; i < channels[0].length; i++) {
+              const l = channels[0][i], r = channels[1][i];
+              if (!this.n && !l && !r) continue;
+              const id = order[Math.floor(this.n / frames)], k = this.n % frames;
+              const value = k >= 501 && k < 718 ? 0 : ((id + 1) * 524288 + k) / 8388608;
+              // Recover the original 24-bit integers. Native sub-frame
+              // interpolation can leave a tiny float residue at an edge.
+              if (Math.round(l * 8388608) !== value * 8388608 ||
+                  Math.round(r * 8388608) !== -value * 8388608) {
+                if (this.first < 0) this.first = this.n;
+                if (this.examples.length < 6) this.examples.push([this.n, value, l, r]);
+                this.wrong++;
+              }
+              if (++this.n === frames * order.length) {
+                this.done = true;
+                this.port.postMessage({ frames: this.n, wrong: this.wrong, first: this.first, examples: this.examples, jumps: this.jumps });
+                break;
+              }
+            }
+            return true;
+          }
+        }
+        registerProcessor('album-check', AlbumCheck);
+      `;
+      const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+      try {
+        await output.context.audioWorklet.addModule(url);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+      const audit = new AudioWorkletNode(output.context, 'album-check', {
+        numberOfInputs: 2, numberOfOutputs: 0, channelCountMode: 'explicit', channelCount: 2,
+      });
+      audit.onprocessorerror = (e) => Object.assign(window, { albumResult: { processorError: e.message } });
+      audit.port.onmessage = (e) => Object.assign(window, { albumResult: e.data });
+      // This independent looping counter feeds the test only. The Mini's
+      // worklet timestamp sometimes jumped even with every sample in order.
+      // Check the actual render sequence including authored silence. — GPT-6.3 Astra
+      const counter = output.context.createBufferSource();
+      counter.buffer = output.context.createBuffer(1, 65536, output.context.sampleRate);
+      const ticks = counter.buffer.getChannelData(0);
+      for (let i = 0; i < ticks.length; i++) ticks[i] = i / ticks.length;
+      counter.loop = true;
+      counter.connect(audit, 0, 1);
+      counter.start();
+      output.connect(audit);
+    }, { order, frames });
+    await page.getByTestId('player-play-toggle').click();
+    const result = await page.waitForFunction(() =>
+      (window as unknown as { albumResult?: object }).albumResult, null, { timeout: 20_000 });
+    expect(await result.jsonValue()).toEqual({ frames: frames * names.length, wrong: 0, first: -1, examples: [], jumps: [] });
+    await expect(page.getByTestId('player-track-name')).toContainText(titles.at(-1)!);
+  } finally {
+    await electronApp.close();
+    await cleanupE2ETestDirectories(dirs);
+  }
+});
 
 test.describe('gapless playback performance', () => {
   test.setTimeout(120_000);

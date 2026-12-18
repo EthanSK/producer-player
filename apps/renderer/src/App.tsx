@@ -1,3 +1,4 @@
+import { AlbumTransport, PLAYBACK_LOAD_TIMEOUT_MS, probeDurationFromUrl } from './albumTransport';
 import {
   useCallback,
   useEffect,
@@ -906,7 +907,6 @@ const REPEAT_MODE_LABEL: Record<RepeatMode, string> = {
   all: 'All',
 };
 
-const PLAYBACK_LOAD_TIMEOUT_MS = 4500;
 const AUTOPLAY_MEDIA_PRELOAD_READY_STATE = 2; // HTMLMediaElement.HAVE_CURRENT_DATA.
 const PLAYBACK_OUTPUT_RECOVERY_DELAY_MS = 80;
 const PLAYBACK_OUTPUT_RECOVERY_MIN_INTERVAL_MS = 750;
@@ -4407,7 +4407,7 @@ export function App(): JSX.Element {
   const songDisplayTitleInputRef = useRef<HTMLInputElement | null>(null);
   const songDisplayTitleSkipBlurSaveRef = useRef(false);
 
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioRef = useRef<AlbumTransport | null>(null);
   const playOnNextLoadRef = useRef(false);
   const playbackIntentPlayingRef = useRef(false);
   const repeatModeRef = useRef<RepeatMode>('off');
@@ -7375,7 +7375,7 @@ export function App(): JSX.Element {
     return offsetY >= bounds.height / 2 ? 'after' : 'before';
   }
 
-  function restorePendingPlayhead(audio: HTMLAudioElement): void {
+  function restorePendingPlayhead(audio: AlbumTransport): void {
     const pendingRestoreTime = pendingRestoreTimeRef.current;
 
     if (pendingRestoreTime === null || !Number.isFinite(pendingRestoreTime) || pendingRestoreTime <= 0) {
@@ -7458,6 +7458,7 @@ export function App(): JSX.Element {
 
   function clearAutoplayMediaPreload(reason: string): void {
     clearAutoplayMediaPreloadStartTimer();
+    audioRef.current?.clearNext();
     autoplayMediaPreloadRequestIdRef.current += 1;
     autoplayMediaPreloadCleanupRef.current?.();
     autoplayMediaPreloadCleanupRef.current = null;
@@ -7737,7 +7738,7 @@ export function App(): JSX.Element {
       await resumePlaybackContextIfNeeded();
     }
 
-    if (intendsPlayback && audio.paused && hasSource && sourceReady) {
+    if (intendsPlayback && audio.paused && !audio.ended && hasSource && sourceReady) {
       try {
         await resumePlaybackContextIfNeeded();
         await audio.play();
@@ -7939,12 +7940,7 @@ export function App(): JSX.Element {
   }
 
   useEffect(() => {
-    const audio = new Audio();
-    // Album-transition timing matters more than tiny memory savings here: keep
-    // the visible element in `auto` mode so a prefetched local file can begin
-    // as soon as we swap to it.
-    audio.preload = 'auto';
-    audio.volume = 1;
+    const audio = new AlbumTransport();
     audioRef.current = audio;
     let playbackAudioContextStateChangeHandler: (() => void) | null = null;
 
@@ -7954,7 +7950,7 @@ export function App(): JSX.Element {
         const playbackAudioContext = new AudioContextConstructor();
         const playbackTransformGainNode = playbackAudioContext.createGain();
         const playbackGainNode = playbackAudioContext.createGain();
-        const playbackSourceNode = playbackAudioContext.createMediaElementSource(audio);
+        const playbackSourceNode = playbackAudioContext.createMediaElementSource(audio.media);
 
         // Create analyser node for real-time FFT/level data
         const playbackAnalyserNode = playbackAudioContext.createAnalyser();
@@ -7992,6 +7988,7 @@ export function App(): JSX.Element {
         channelSplitter.connect(analyserL, 0);
         channelSplitter.connect(analyserR, 1);
 
+        audio.connect(playbackTransformGainNode);
         playbackAudioContextRef.current = playbackAudioContext;
         playbackTransformGainNodeRef.current = playbackTransformGainNode;
         playbackGainNodeRef.current = playbackGainNode;
@@ -8131,6 +8128,7 @@ export function App(): JSX.Element {
       });
 
       if (mode === 'one') {
+        audio.clearNext();
         activatePluginAudioRouteForSong(lastLoadedSongIdRef.current, 'repeat-one-rewind', {
           forceBoundaryReset: true,
         });
@@ -8154,6 +8152,7 @@ export function App(): JSX.Element {
         checklistDraftTextRef.current.trim().length > 0;
 
       if (checklistTyping) {
+        audio.clearNext();
         const endedAt = Number.isFinite(audio.duration) ? audio.duration : currentTimeSecondsRef.current;
         setCurrentTimeSeconds(endedAt);
         setIsPlaying(false);
@@ -8165,6 +8164,7 @@ export function App(): JSX.Element {
       }
 
       if (!autoplayNextEnabledRef.current) {
+        audio.clearNext();
         const endedAt = Number.isFinite(audio.duration) ? audio.duration : currentTimeSecondsRef.current;
         setCurrentTimeSeconds(endedAt);
         setIsPlaying(false);
@@ -8194,6 +8194,7 @@ export function App(): JSX.Element {
       }
 
       if (!advanced) {
+        audio.clearNext();
         setIsPlaying(false);
         playbackIntentPlayingRef.current = false;
       }
@@ -8305,8 +8306,7 @@ export function App(): JSX.Element {
       playbackIntentPlayingRef.current = false;
 
       audio.pause();
-      audio.removeAttribute('src');
-      audio.load();
+      audio.clear();
 
       audio.removeEventListener('timeupdate', onTimeUpdate);
       audio.removeEventListener('loadedmetadata', onLoadedMetadata);
@@ -9255,31 +9255,27 @@ export function App(): JSX.Element {
     []
   );
 
+  const requestedPlaybackVersion =
+    snapshot.versions.find((version) => version.id === selectedPlaybackVersionId) ?? null;
+  // A rescan can archive the playing export before the selection effect runs.
+  // Resolve its replacement in this render so the player never sees a missing
+  // selection and pauses. Keep an explicitly cued older version while it exists.
+  // Found and fixed by GPT-6.3 Astra. — GPT-6.3 Astra
+  const selectedPlaybackVersion = requestedPlaybackVersion ?? (
+    selectedPlaybackVersionId && selectedSong && selectedSong.id === lastLoadedSongIdRef.current
+      ? getLatestSongVersion(selectedSong)
+      : null
+  );
+
   useEffect(() => {
     if (!selectedSong) {
       setSelectedPlaybackVersionId(null);
       return;
     }
 
-    const availableVersionIds = new Set(selectedSong.versions.map((version) => version.id));
-
-    if (selectedPlaybackVersionId && availableVersionIds.has(selectedPlaybackVersionId)) {
-      return;
-    }
-
-    const currentPlaybackSelectionStillExists =
-      selectedPlaybackVersionId !== null &&
-      snapshot.versions.some((version) => version.id === selectedPlaybackVersionId);
-
-    if (currentPlaybackSelectionStillExists) {
-      return;
-    }
-
+    if (requestedPlaybackVersion) return;
     setSelectedPlaybackVersionId(getPreferredPlaybackVersionId(selectedSong));
-  }, [selectedPlaybackVersionId, selectedSong, snapshot.versions]);
-
-  const selectedPlaybackVersion =
-    snapshot.versions.find((version) => version.id === selectedPlaybackVersionId) ?? null;
+  }, [requestedPlaybackVersion, selectedSong]);
   const selectedPlaybackFilePath = selectedPlaybackVersion?.filePath ?? null;
   const selectedPlaybackSongId = selectedPlaybackVersion?.songId ?? null;
   selectedPlaybackSongIdRef.current = selectedPlaybackSongId;
@@ -11557,8 +11553,7 @@ export function App(): JSX.Element {
       setPlaybackSourceReady(false);
       setPlaybackSourceSupport('unknown');
       audio.pause();
-      audio.removeAttribute('src');
-      audio.load();
+      audio.clear();
       logPlaybackEvent('source-cleared', {
         reason: clearReason,
       });
@@ -11589,8 +11584,7 @@ export function App(): JSX.Element {
       setPlaybackSourceReady(false);
       setPlaybackSourceSupport('unknown');
       audio.pause();
-      audio.removeAttribute('src');
-      audio.load();
+      audio.clear();
       logPlaybackEvent('source-cleared', {
         reason: clearReason,
       });
@@ -11635,14 +11629,37 @@ export function App(): JSX.Element {
       const message = buildMissingFileMessage(activeSource.filePath);
       setPlaybackError(message);
       audio.pause();
-      audio.removeAttribute('src');
-      audio.load();
+      audio.clear();
       logPlaybackEvent('source-missing', {
         message,
       });
       return;
     }
 
+    const supportHint = activeSource.mimeType ? audio.media.canPlayType(activeSource.mimeType) : '';
+    setPlaybackSourceSupport(supportHint || 'no');
+
+    if (shouldStartAutoplayHandoffAtZero && selectedPlaybackVersion &&
+        audio.adopt(buildPlaybackSourceCacheKey(selectedPlaybackVersion), activeSource.url)) {
+      // The next song is already audible. Update the queue and UI without
+      // changing the gain, seeking to zero, or playing a second copy.
+      // Found and fixed by GPT-6.3 Astra.
+      lastLoadedSongIdRef.current = activeSourceKey;
+      playOnNextLoadRef.current = false;
+      playbackIntentPlayingRef.current = true;
+      activatePluginAudioRouteForSong(activeSourceKey, 'scheduled-handoff');
+      setPlaybackSourceReady(true);
+      setCurrentTimeSeconds(audio.currentTime);
+      setDurationSeconds(audio.duration);
+      playbackSourceRef.current = activeSource;
+      logPlaybackEvent('source-selected', { filePath: activeSource.filePath, scheduled: true });
+      return;
+    }
+
+    const fallbackPreloaded = isAutoplayMediaPreloaded(activeSource);
+    const useClock = playbackPreviewMode === 'mix' && !pluginAudioBridgeEnabled &&
+      !fallbackPreloaded && !normalizationPreviewEnabled && !eqEnabled &&
+      !pluginChainsBySongIdRef.current.get(activeSourceKey)?.items.some((item) => item.enabled);
     const shouldResumeAfterSwitch = shouldAutoplayOnTransportSwitch({
       audioPaused: audio.paused,
       playOnNextLoad: playOnNextLoadRef.current,
@@ -11658,7 +11675,7 @@ export function App(): JSX.Element {
     const gainNode = playbackGainNodeRef.current;
     const audioContext = playbackAudioContextRef.current;
     const shouldUseInstantPreloadedHandoff =
-      shouldResumeAfterSwitch && isAutoplayMediaPreloaded(activeSource);
+      shouldResumeAfterSwitch && fallbackPreloaded;
 
     /** Apply the source change, log it, and start loading. */
     const commitSourceSwitch = () => {
@@ -11670,15 +11687,6 @@ export function App(): JSX.Element {
       activatePluginAudioRouteForSong(activeSourceKey, 'source-switch', {
         forceBoundaryReset: true,
       });
-      audio.removeAttribute('src');
-      audio.src = activeSource.url;
-
-      const supportHintRaw = activeSource.mimeType ? audio.canPlayType(activeSource.mimeType) : '';
-      const supportHint =
-        supportHintRaw === 'probably' || supportHintRaw === 'maybe' ? supportHintRaw : 'no';
-
-      setPlaybackSourceSupport(supportHint);
-
       logPlaybackEvent('source-selected', {
         mode: playbackPreviewMode,
         filePath: activeSource.filePath,
@@ -11694,7 +11702,16 @@ export function App(): JSX.Element {
         gainNode.gain.setValueAtTime(0, audioContext.currentTime);
       }
 
-      audio.load();
+      audio.setSource(
+        activeSource.url,
+        useClock,
+        selectedPlaybackVersion
+          ? getDurationSecondsFromVersion(
+              selectedPlaybackVersion, resolvedAlbumDurationSecondsByVersionId[selectedPlaybackVersion.id]
+            )
+          : null,
+        selectedPlaybackVersion ? buildPlaybackSourceCacheKey(selectedPlaybackVersion) : undefined
+      );
 
       if (shouldUseInstantPreloadedHandoff) {
         playOnNextLoadRef.current = false;
@@ -11797,63 +11814,6 @@ export function App(): JSX.Element {
     }
 
     let cancelled = false;
-
-    const probeDurationFromUrl = (
-      url: string,
-      signal: AbortSignal
-    ): Promise<number | null> => {
-      return new Promise((resolve, reject) => {
-        const probe = new Audio();
-        probe.preload = 'metadata';
-        let settled = false;
-
-        const cleanup = () => {
-          signal.removeEventListener('abort', onAbort);
-          probe.pause();
-          probe.removeAttribute('src');
-          probe.load();
-        };
-
-        const settle = (value: number | null) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          resolve(value);
-        };
-
-        const onAbort = () => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          reject(new DOMException('Playback started', 'AbortError'));
-        };
-
-        probe.addEventListener(
-          'loadedmetadata',
-          () => {
-            const nextDuration = Number.isFinite(probe.duration) && probe.duration > 0 ? probe.duration : null;
-            settle(nextDuration);
-          },
-          { once: true }
-        );
-
-        probe.addEventListener(
-          'error',
-          () => {
-            settle(null);
-          },
-          { once: true }
-        );
-
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
-        signal.addEventListener('abort', onAbort, { once: true });
-        probe.src = url;
-        probe.load();
-      });
-    };
 
     void (async () => {
       const resolvedEntries: Array<[string, number]> = [];
@@ -11965,6 +11925,17 @@ export function App(): JSX.Element {
     if (queuedInsertReady && audioRef.current?.paused) setPluginAudioBridgeEnabled(true);
   }, [queuedInsertReady, isPlaying]);
 
+  // The two songs must share an unchanged, clean path. Respect a saved EQ,
+  // a platform preview, an enabled insert or a note being typed at the end. — GPT-6.3 Astra
+  const nextSongId = nextAutoplayPlaybackVersion?.songId;
+  const nextHasEq = useMemo(() => nextSongId && readEqLiveStateForSong(nextSongId)?.eqEnabled,
+    [nextSongId]);
+  const scheduleCleanJoin = !pluginAudioBridgeEnabled && !normalizationPreviewEnabled &&
+    !eqEnabled && !!nextSongId && !!selectedPlaybackSongId &&
+    !pluginChainsBySongId[selectedPlaybackSongId]?.items.some((item) => item.enabled) &&
+    !pluginChainsBySongId[nextSongId]?.items.some((item) => item.enabled) &&
+    !(checklistModalSongId === selectedPlaybackSongId && checklistDraftText.trim()) &&
+    !nextHasEq;
   const autoplayMediaPreloadWindowOpen =
     getAutoplayMediaPreloadDelayMs({
       currentTimeSeconds,
@@ -11976,7 +11947,12 @@ export function App(): JSX.Element {
     }) === 0;
 
   useEffect(() => {
-    if (!autoplayNextEnabled || playbackPreviewMode !== 'mix' || !nextAutoplayPlaybackVersion) {
+    const audio = audioRef.current;
+    if (audio?.ended && autoplayHandoffStartAtZeroSongIdRef.current) return;
+    const repeatCurrent = repeatMode === 'one' || (repeatMode === 'all' && autoplayNextEnabled &&
+      nextAutoplayPlaybackVersion?.id === selectedPlaybackVersion?.id);
+    audio?.setRepeatOne(repeatCurrent && playbackPreviewMode === 'mix');
+    if (repeatCurrent || !autoplayNextEnabled || playbackPreviewMode !== 'mix' || !nextAutoplayPlaybackVersion) {
       clearAutoplayMediaPreload('autoplay-inactive');
       return;
     }
@@ -11987,6 +11963,12 @@ export function App(): JSX.Element {
       clearAutoplayMediaPreload('playback-not-intended');
       return;
     }
+    const cacheKey = buildPlaybackSourceCacheKey(nextAutoplayPlaybackVersion);
+    if (scheduleCleanJoin && !playbackSourceReady) return;
+    const schedule = scheduleCleanJoin;
+    if (audio?.nextKey && (!schedule || audio.nextKey !== cacheKey || !autoplayMediaPreloadWindowOpen)) {
+      clearAutoplayMediaPreload('queue-or-route-changed');
+    }
     if (!autoplayMediaPreloadWindowOpen) {
       // currentTime still re-renders the component, but this boolean changes
       // only once when a long track enters its closing lead window. That keeps
@@ -11996,7 +11978,9 @@ export function App(): JSX.Element {
     }
 
     let cancelled = false;
-    const delayMs = getPlaybackSidecarMediaDelayMs();
+    // The buffer replaces the hidden media preload on a clean join. Start
+    // inside the same lookahead window, including very short interludes. — GPT-6.3 Astra
+    const delayMs = schedule ? 0 : getPlaybackSidecarMediaDelayMs();
 
     const startPreload = (): void => {
       void resolvePlaybackSourceForVersion(nextAutoplayPlaybackVersion)
@@ -12009,7 +11993,28 @@ export function App(): JSX.Element {
             sourceStrategy: source.sourceStrategy,
             deferredByMs: delayMs,
           });
-          startAutoplayMediaPreload(nextAutoplayPlaybackVersion, source);
+          if (schedule && source.exists && audio) {
+            const filePath = nextAutoplayPlaybackVersion.filePath;
+            const seconds = getDurationSecondsFromVersion(nextAutoplayPlaybackVersion,
+              resolvedAlbumDurationSecondsByVersionId[nextAutoplayPlaybackVersion.id]);
+            void audio.prepareNext(cacheKey, source.url, seconds).then((prepared) => {
+              if (cancelled) return;
+              if (!prepared) {
+                startAutoplayMediaPreload(nextAutoplayPlaybackVersion, source);
+                return;
+              }
+              autoplayMediaPreloadStateRef.current = {
+                cacheKey,
+                filePath,
+                url: source.url,
+                readyState: HTMLMediaElement.HAVE_ENOUGH_DATA,
+                status: 'ready',
+              };
+              logPlaybackEvent('autoplay-next-buffer-ready', { filePath });
+            });
+          } else {
+            startAutoplayMediaPreload(nextAutoplayPlaybackVersion, source);
+          }
         })
         .catch((cause: unknown) => {
           if (cancelled) {
@@ -12052,6 +12057,10 @@ export function App(): JSX.Element {
     };
   }, [
     autoplayNextEnabled,
+    repeatMode,
+    selectedPlaybackVersion?.id,
+    scheduleCleanJoin,
+    playbackSourceReady,
     autoplayMediaPreloadWindowOpen,
     isPlaying,
     nextAutoplayPlaybackVersion,
@@ -13222,6 +13231,7 @@ export function App(): JSX.Element {
           audio && Number.isFinite(audio.duration) ? audio.duration : null,
         audioPaused: audio?.paused ?? null,
         audioEnded: audio?.ended ?? null,
+        usesAlbumClock: audio?.clocked ?? false,
         audioReadyState: audio?.readyState ?? null,
         playbackSourceReady: playbackSourceReadyRef.current,
         playbackAudioContextState: playbackAudioContextRef.current?.state ?? null,

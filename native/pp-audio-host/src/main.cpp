@@ -1069,6 +1069,9 @@ juce::var handleLoadPlugin (const juce::var& params)
         return makeError (errorMessage.isEmpty() ? juce::String ("load_plugin: createPluginInstance failed")
                                                  : juce::String ("load_plugin: ") + errorMessage);
 
+    // Nectar 4's AU asks for four inputs. Disabling its auxiliary bus also
+    // crashes the AU. Keep the buses enabled and supply silence to unconnected
+    // inputs below. Found and fixed by GPT-6.3 Astra.
     plugin->enableAllBuses();
     plugin->prepareToPlay (sampleRate, blockSize);
 
@@ -1174,7 +1177,7 @@ juce::var handleProcessBlock (const juce::var& params)
     double sampleRate = (double) obj->getProperty ("sampleRate");
     int blockSize = (int) obj->getProperty ("blockSize");
     if (sampleRate <= 0.0) sampleRate = 48000.0;
-    if (blockSize <= 0) blockSize = frames;
+    blockSize = juce::jmax (frames, blockSize);
 
     // Collect enabled instances, in declared order, along with per-slot
     // Ableton-style I/O gains. Unknown/disabled slots are skipped silently
@@ -1253,7 +1256,43 @@ juce::var handleProcessBlock (const juce::var& params)
         // output gain post-DSP. Identity (1.0) is a no-op fast-path in
         // JUCE's applyGain implementation.
         if (slot.inputGain != 1.0f) buffer.applyGain (slot.inputGain);
-        loaded->plugin->processBlock (buffer, emptyMidi);
+        // Some plugins keep auxiliary buses enabled or change layout during
+        // state restore. Supply all channels JUCE can address, clear unconnected
+        // inputs every block, and return only the main output. — GPT-6.3 Astra
+        auto& plugin = *loaded->plugin;
+        const int inputs = plugin.getMainBusNumInputChannels();
+        const int outputs = plugin.getMainBusNumOutputChannels();
+        const int width = juce::jmax (plugin.getTotalNumInputChannels(),
+                                       plugin.getTotalNumOutputChannels());
+        if (inputs <= 0 || outputs <= 0)
+            return makeError ("process_block: no main audio input or output");
+        if (inputs == channels && outputs == channels && width == channels)
+        {
+            plugin.processBlock (buffer, emptyMidi);
+        }
+        else
+        {
+            juce::AudioBuffer<float> routed (width, frames);
+            routed.clear();
+            if (inputs == 1 && channels == 2)
+            {
+                routed.addFrom (0, 0, buffer, 0, 0, frames, 0.5f);
+                routed.addFrom (0, 0, buffer, 1, 0, frames, 0.5f);
+            }
+            else
+            {
+                for (int ch = 0; ch < juce::jmin (inputs, channels); ++ch)
+                    routed.copyFrom (ch, 0, buffer, ch, 0, frames);
+            }
+            plugin.processBlock (routed, emptyMidi);
+            for (int ch = 0; ch < channels; ++ch)
+            {
+                if (ch < outputs || outputs == 1)
+                    buffer.copyFrom (ch, 0, routed, outputs == 1 ? 0 : ch, 0, frames);
+                else
+                    buffer.clear (ch, 0, frames);
+            }
+        }
         if (slot.outputGain != 1.0f) buffer.applyGain (slot.outputGain);
     }
 

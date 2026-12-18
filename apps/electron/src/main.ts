@@ -171,6 +171,7 @@ import { saveSongProjectCopy } from './song-project-copy';
 import {
   PluginHostService,
   defaultGlobalPluginScanPaths,
+  resolveSidecarBinary,
   resolveSidecarBinaryCandidates,
 } from './plugin-host-service';
 import { PluginPresetLibraryStore } from './plugin-preset-library';
@@ -641,6 +642,10 @@ let userStateService: UserStateService | null = null;
 // v3.39 Phase 1a — plugin-host sidecar. Lazy: `.start()` is only called the
 // first time the renderer asks for a plugin scan, so sessions that never
 // touch plugin UI don't pay the spawn cost.
+// Launch directories vary between Finder, workspaces and tests. Resolve from
+// the running build for both the UI and the host. Found and fixed by GPT-6.3 Astra.
+const pluginHostRoot = resolve(__dirname, '../../..');
+const pluginHostBinary = resolveSidecarBinary(pluginHostRoot);
 let pluginHostService: PluginHostService | null = null;
 let pluginPresetLibrary: PluginPresetLibraryStore | null = null;
 let shouldAttemptSidecarOrderRestore = false;
@@ -3226,7 +3231,9 @@ async function resolveUniqueDirectoryPath(baseDirectoryPath: string): Promise<st
 async function writeJsonAtomic(filePath: string, payload: unknown): Promise<void> {
   await fs.mkdir(dirname(filePath), { recursive: true });
 
-  const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  // Library notifications and UI saves can land in the same millisecond.
+  // Never rename another write's temporary file. Found and fixed by GPT-6.3 Astra.
+  const tempPath = `${filePath}.tmp-${process.pid}-${randomUUID()}`;
   const serialized = `${JSON.stringify(payload, null, 2)}\n`;
 
   await fs.writeFile(tempPath, serialized, 'utf8');
@@ -3571,17 +3578,24 @@ function arraysEqual(left: string[], right: string[]): boolean {
   return true;
 }
 
+// Read the saved order before linkFolder publishes its initial (unsorted)
+// snapshot and starts writing to this same file. Found and fixed by GPT-6.3 Astra.
+async function linkFolderWithSavedOrder(service: FileLibraryService, path: string): Promise<LibrarySnapshot> {
+  const saved = shouldAttemptSidecarOrderRestore ? await readFolderOrderSidecar(path) : null;
+  const snapshot = await service.linkFolder(path);
+  return saved ? restoreSongOrderFromSidecars(service, { path, saved }) : snapshot;
+}
+
 async function restoreSongOrderFromSidecars(
   service: FileLibraryService,
-  folderPaths?: string[]
+  linked?: { path: string; saved: FolderOrderSidecar }
 ): Promise<LibrarySnapshot> {
-  const targetFolderPathSet = folderPaths ? new Set(folderPaths.map((value) => resolve(value))) : null;
 
   let snapshot = service.getSnapshot();
   let nextOrder = snapshot.songs.map((song) => song.id);
 
   for (const folder of snapshot.linkedFolders) {
-    if (targetFolderPathSet && !targetFolderPathSet.has(resolve(folder.path))) {
+    if (linked && linked.path !== resolve(folder.path)) {
       continue;
     }
 
@@ -3590,7 +3604,7 @@ async function restoreSongOrderFromSidecars(
       continue;
     }
 
-    const sidecar = await readFolderOrderSidecar(folder.path);
+    const sidecar = linked?.saved ?? await readFolderOrderSidecar(folder.path);
     if (!sidecar) {
       continue;
     }
@@ -3635,7 +3649,17 @@ async function restoreSongOrderFromSidecars(
   return snapshot;
 }
 
-async function writePersistedState(snapshot: LibrarySnapshot): Promise<void> {
+// Finish snapshots in publication order, including the last explicit album
+// reorder before the user closes the app. Found and fixed by GPT-6.3 Astra.
+let librarySave = Promise.resolve();
+function writePersistedState(snapshot: LibrarySnapshot): Promise<void> {
+  librarySave = librarySave.then(() => persistLibrarySnapshot(snapshot)).catch((error: unknown) => {
+    log.error('Failed to persist library snapshot', error);
+  });
+  return librarySave;
+}
+
+async function persistLibrarySnapshot(snapshot: LibrarySnapshot): Promise<void> {
   const payload: PersistedState = {
     version: 3,
     linkedFolderPaths: snapshot.linkedFolders.map((folder) => resolve(folder.path)),
@@ -5559,6 +5583,8 @@ function getMicrophonePermissionStatus(): MicrophonePermissionStatus {
 
 function buildEnvironmentInfo(): ProducerPlayerEnvironment {
   return {
+    // Use the host's resolver, without starting a scan. Found and fixed by GPT-6.3 Astra.
+    pluginHostAvailable: pluginHostBinary !== null,
     isMacAppStoreSandboxed: IS_MAC_APP_STORE_SANDBOX,
     canLinkFolderByPath: !IS_MAC_APP_STORE_SANDBOX,
     canRequestSecurityScopedBookmarks: IS_MAC_APP_STORE_SANDBOX,
@@ -5711,11 +5737,7 @@ function createMcpControlTools(service: FileLibraryService): ProducerPlayerMcpTo
           throw new Error('Manual path linking is disabled in the Mac App Store sandbox build.');
         }
         const folderPath = resolve(readMcpStringArg(args, 'path'));
-        let snapshot = await service.linkFolder(folderPath);
-        if (shouldAttemptSidecarOrderRestore) {
-          snapshot = await restoreSongOrderFromSidecars(service, [folderPath]);
-        }
-        return snapshot;
+        return linkFolderWithSavedOrder(service, folderPath);
       },
     },
     {
@@ -6752,16 +6774,12 @@ function registerIpcHandlers(service: FileLibraryService): void {
       beginFolderSecurityScope(resolvedPath);
 
       try {
-        snapshot = await service.linkFolder(resolvedPath);
+        snapshot = await linkFolderWithSavedOrder(service, resolvedPath);
       } catch (error) {
         log.error('Failed to link folder', { path: resolvedPath, error: error instanceof Error ? error.message : String(error) });
         releaseFolderSecurityScope(resolvedPath);
         forgetFolderBookmark(resolvedPath);
         throw error;
-      }
-
-      if (shouldAttemptSidecarOrderRestore) {
-        snapshot = await restoreSongOrderFromSidecars(service, [resolvedPath]);
       }
     }
 
@@ -6776,12 +6794,7 @@ function registerIpcHandlers(service: FileLibraryService): void {
     }
 
     const resolvedPath = resolve(folderPath);
-    let snapshot = await service.linkFolder(resolvedPath);
-    if (shouldAttemptSidecarOrderRestore) {
-      snapshot = await restoreSongOrderFromSidecars(service, [resolvedPath]);
-    }
-
-    return snapshot;
+    return linkFolderWithSavedOrder(service, resolvedPath);
   });
 
   ipcMain.handle(IPC_CHANNELS.UNLINK_FOLDER, async (_event, folderId: string) => {
@@ -6811,7 +6824,9 @@ function registerIpcHandlers(service: FileLibraryService): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.REORDER_SONGS, async (_event, songIds: string[]) => {
-    return service.reorderSongs(Array.isArray(songIds) ? songIds : []);
+    const snapshot = await service.reorderSongs(Array.isArray(songIds) ? songIds : []);
+    await librarySave;
+    return snapshot;
   });
 
   ipcMain.handle(
@@ -7884,7 +7899,7 @@ function registerIpcHandlers(service: FileLibraryService): void {
       ? await userStateService.setPluginScanPaths(options.paths)
       : await userStateService.getPluginScanPaths();
 
-    if (!pluginHostService) pluginHostService = new PluginHostService();
+    if (!pluginHostService) pluginHostService = new PluginHostService(pluginHostBinary);
     ensurePluginHostForwarders(pluginHostService);
     // v3.50 — log availability + the resolved sidecar path up front so
     // production logs make the failure mode unambiguous. In v3.46 the
@@ -7897,7 +7912,7 @@ function registerIpcHandlers(service: FileLibraryService): void {
       `[plugin-host] scan requested (sidecar available=${sidecarAvailable}, path=${sidecarPath ?? 'null'})`,
     );
     if (!sidecarAvailable) {
-      const candidatePaths = resolveSidecarBinaryCandidates();
+      const candidatePaths = resolveSidecarBinaryCandidates(pluginHostRoot);
       log.warn(
         `[plugin-host] scan unavailable: pp-audio-host sidecar missing. searched=${candidatePaths.join(', ')}`,
       );
@@ -7956,7 +7971,7 @@ function registerIpcHandlers(service: FileLibraryService): void {
    * Errors are logged, never thrown.
    */
   const reconcileChainIfPossible = (chain: TrackPluginChain): Promise<void> => {
-    if (!pluginHostService) pluginHostService = new PluginHostService();
+    if (!pluginHostService) pluginHostService = new PluginHostService(pluginHostBinary);
     ensurePluginHostForwarders(pluginHostService);
     if (!pluginHostService.isAvailable()) return Promise.resolve(); // sidecar not built yet
     const service = pluginHostService;
@@ -8048,9 +8063,13 @@ function registerIpcHandlers(service: FileLibraryService): void {
     IPC_CHANNELS.PLUGIN_TOGGLE_ENABLED,
     async (_event, songId: string, instanceId: string, enabled: boolean) => {
       if (!userStateService) throw new Error('User state service not initialized');
-      // Toggle is a pure runtime flag — the sidecar keeps the instance
-      // loaded either way. Flipping it is instant; no reconcile needed.
-      return userStateService.togglePluginEnabled(songId, instanceId, enabled);
+      const chain = await userStateService.togglePluginEnabled(songId, instanceId, enabled);
+      // An all-bypassed track skips cold loading until explicitly enabled.
+      // Keep already loaded slots warm for live A/B. — GPT-6.3 Astra
+      if (enabled && !pluginHostService?.getLoadedInstanceIds().includes(instanceId)) {
+        void reconcileChainIfPossible(chain);
+      }
+      return chain;
     },
   );
 
@@ -8104,7 +8123,9 @@ function registerIpcHandlers(service: FileLibraryService): void {
       if (chain.every((item) => !item.enabled)) return fallback;
 
       const service = getOrCreatePluginHost();
-      if (!service.isAvailable()) return fallback;
+      // Queued audio from an exited process must never respawn it behind
+      // the crash guard. Only reconciliation loads instances. — GPT-6.3 Astra
+      if (!service.isRunning()) return fallback;
 
       try {
         return await service.processBlock({
@@ -8185,7 +8206,7 @@ function registerIpcHandlers(service: FileLibraryService): void {
   };
 
   const getOrCreatePluginHost = (): PluginHostService => {
-    if (!pluginHostService) pluginHostService = new PluginHostService();
+    if (!pluginHostService) pluginHostService = new PluginHostService(pluginHostBinary);
     ensurePluginHostForwarders(pluginHostService);
     return pluginHostService;
   };

@@ -7,6 +7,9 @@ import {
   launchProducerPlayer,
 } from './helpers/electron-app';
 
+// Pin the mock's current release to the actual app version so a version
+// bump does not silently turn it into a downgrade target. — GPT-6.3 Astra
+const currentVersion: string = require('../../../package.json').version;
 function platformMetadataAssetName(): string {
   if (process.platform === 'darwin') return 'latest-mac.yml';
   if (process.platform === 'linux') return 'latest-linux.yml';
@@ -70,7 +73,7 @@ test.describe('Support update downgrade control', () => {
     const dirs = await createE2ETestDirectories('update-downgrade-click');
     const recordPath = path.join(dirs.userDataDirectory, 'downgrade-record.json');
     const releases = [
-      releaseFixture('v3.265.0', '3.265.0'),
+      releaseFixture(`v${currentVersion}`, currentVersion),
       releaseFixture('v3.264.0', '3.264.0'),
       releaseFixture('v3.263.0', '3.263.0'),
     ];
@@ -111,7 +114,7 @@ test.describe('Support update downgrade control', () => {
   test('does not downgrade when no older release is available', async () => {
     const dirs = await createE2ETestDirectories('update-downgrade-none');
     const recordPath = path.join(dirs.userDataDirectory, 'downgrade-record.json');
-    const releases = [releaseFixture('v3.265.0', '3.265.0')];
+    const releases = [releaseFixture(`v${currentVersion}`, currentVersion)];
     const { electronApp, page } = await launchProducerPlayer(dirs.userDataDirectory, {
       extraEnv: {
         PRODUCER_PLAYER_E2E_DOWNGRADE_RELEASES_JSON: JSON.stringify(releases),

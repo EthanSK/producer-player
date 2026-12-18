@@ -1,3 +1,4 @@
+import { fakeCodexModelServer } from './helpers/fake-codex-models';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { test, expect } from '@playwright/test';
@@ -34,6 +35,7 @@ if (args.includes('--version') || args.includes('-V') || args.includes('-v')) {
   process.exit(0);
 }
 
+${fakeCodexModelServer} else {
 let stdin = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
@@ -125,6 +127,7 @@ process.stdin.on('end', () => {
   emitNextChunk();
 });
 process.stdin.resume();
+}
 `;
 }
 

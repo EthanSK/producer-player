@@ -112,6 +112,7 @@ export interface PluginChainStripProps {
    * warning + a `data-unstable` attribute for tests.
    */
   unstable?: boolean;
+  scanUnavailableReason?: string;
 }
 
 function findPluginInfo(
@@ -745,6 +746,7 @@ export function PluginChainStrip(props: PluginChainStripProps): JSX.Element {
             setBrowserOpen(false);
           }}
           onScan={onScan}
+          scanUnavailableReason={props.scanUnavailableReason}
           onSetScanPaths={onSetScanPaths}
           onPickScanPaths={onPickScanPaths}
         />

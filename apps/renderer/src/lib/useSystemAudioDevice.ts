@@ -24,10 +24,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
  *     this, callers can opt into the optional polling fallback by passing
  *     `pollIntervalMs`.
  *
- * Labels are only populated after the page has been granted microphone
- * permission at least once (Web Audio API security model). The hook does
- * NOT prompt — callers should explicitly call `unlockSystemAudioDeviceLabels`
- * before mounting consumers that need labels.
+ * Output discovery must never request an input stream. A device change or
+ * an explicit refresh re-reads the labels exposed by the host.
+ * Found and fixed by GPT-6.3 Astra.
  */
 
 export interface SystemAudioDevice {
@@ -68,8 +67,7 @@ export interface SystemAudioDevice {
   groupId: string;
   /**
    * Human-readable name of the device (e.g. "MacBook Pro Speakers", "AirPods
-   * Pro"). Empty string when labels are unavailable (permission not granted)
-   * — call `unlockSystemAudioDeviceLabels()` once to unlock these.
+   * Pro"). Empty string if the OS does not expose the label. — GPT-6.3 Astra
    */
   label: string;
 }
@@ -163,37 +161,6 @@ export async function readSystemAudioDevice(): Promise<SystemAudioDevice> {
     };
   } catch {
     return EMPTY_DEVICE;
-  }
-}
-
-/**
- * Unlock device labels by requesting microphone permission once. Modern
- * browsers (Chromium included) only populate `MediaDeviceInfo.label` when
- * the page has at least one active or previously-granted media permission.
- * Without this, `enumerateDevices` returns labels as empty strings.
- *
- * Idempotent — safe to call multiple times. Returns true when permission
- * was granted (or already had been) and labels are now available; false
- * when the user denied or the API is unavailable.
- */
-export async function unlockSystemAudioDeviceLabels(): Promise<boolean> {
-  if (
-    typeof navigator === 'undefined' ||
-    !navigator.mediaDevices ||
-    typeof navigator.mediaDevices.getUserMedia !== 'function'
-  ) {
-    return false;
-  }
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    // Immediately stop the tracks — we only requested permission to unlock
-    // labels, we never want to actually record audio.
-    for (const track of stream.getTracks()) {
-      track.stop();
-    }
-    return true;
-  } catch {
-    return false;
   }
 }
 

@@ -222,6 +222,7 @@ export interface ProducerPlayerAppVersion {
 }
 
 export interface ProducerPlayerEnvironment {
+  pluginHostAvailable: boolean;
   isMacAppStoreSandboxed: boolean;
   canLinkFolderByPath: boolean;
   canRequestSecurityScopedBookmarks: boolean;

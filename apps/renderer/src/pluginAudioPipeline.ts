@@ -102,6 +102,11 @@ export class PluginAudioOutputTimeline {
     return true;
   }
 
+  // Old routes may finish a pending block, never a block already heard. — GPT-6.3 Astra
+  isPending(sequence: number): boolean {
+    return this.bySequence.has(sequence);
+  }
+
   takeOutput(): PluginAudioTimelineOutput | null {
     if (this.pending.length <= this.latencyBlocks) {
       return null;

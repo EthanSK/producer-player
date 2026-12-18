@@ -31,6 +31,17 @@ class AudioOutputComparisonTests(unittest.TestCase):
         report = compare_arrays(source, capture, self.sample_rate)
         self.assertEqual(report["verdict"], "PASS", report)
 
+    def test_off_grid_capture_and_forward_skip(self) -> None:
+        source = np.random.default_rng(77).normal(0, 0.12, self.sample_rate * 7).astype(np.float32)
+        for phase in range(1, 10):
+            clean = source[phase : self.sample_rate * 5]
+            report = compare_arrays(source, clean, self.sample_rate)
+            self.assertEqual(report["verdict"], "PASS", report)
+            skipped = np.concatenate([clean[:4000], clean[4240:]])
+            report = compare_arrays(source, skipped, self.sample_rate)
+            self.assertEqual(report["verdict"], "FAIL", report)
+            self.assertGreater(report["metrics"]["forwardSkipCount"], 0, report)
+
     def test_repeated_audio_fails(self) -> None:
         source = self.make_source()
         clean = source[: 5 * self.sample_rate]

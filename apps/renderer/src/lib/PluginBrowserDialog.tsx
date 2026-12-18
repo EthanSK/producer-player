@@ -30,6 +30,7 @@ import type {
 export interface PluginBrowserDialogProps {
   library: ScannedPluginLibrary | null;
   scanning: boolean;
+  scanUnavailableReason?: string;
   /**
    * v3.171 — latest `scan_progress` event from the sidecar. Used to render
    * "Scanning plugins (k/n): name" inline in the empty-state placeholder
@@ -239,7 +240,7 @@ export function PluginBrowserDialog(props: PluginBrowserDialogProps): JSX.Elemen
             type="button"
             className="plugin-browser-dialog__scan ghost"
             onClick={() => onScan(customPaths)}
-            disabled={scanning}
+            disabled={scanning || !!props.scanUnavailableReason}
             data-testid="plugin-browser-dialog-scan"
             title="Scan the listed plugin paths"
           >
@@ -252,7 +253,9 @@ export function PluginBrowserDialog(props: PluginBrowserDialogProps): JSX.Elemen
             <div>
               <h3>Scan paths</h3>
               <p>
-                {usingDefaultPaths
+                {props.scanUnavailableReason ? (
+                  <strong data-testid="plugin-scan-unavailable">{props.scanUnavailableReason}</strong>
+                ) : usingDefaultPaths
                   ? 'Using standard macOS VST3/AU folders until you add custom paths.'
                   : 'Scanning only the paths listed below.'}
               </p>
@@ -359,7 +362,7 @@ export function PluginBrowserDialog(props: PluginBrowserDialogProps): JSX.Elemen
                 ) : null}
               </>
             ) : (
-              <p>No plugins loaded yet. Set paths if needed, then click the scan button when you want to search.</p>
+              <p>{props.scanUnavailableReason ? 'No plugins loaded.' : 'No plugins loaded yet. Set paths if needed, then click the scan button when you want to search.'}</p>
             )}
           </div>
         ) : (

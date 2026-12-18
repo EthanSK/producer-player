@@ -111,8 +111,20 @@ def compare_arrays(
     # output-volume differences.
     source_feature = np.diff(source, prepend=source[0]).astype(np.float32)
     capture_feature = np.diff(capture, prepend=capture[0]).astype(np.float32)
+    # A capture can begin between 5 ms search steps. Find the grid phase
+    # once at sample resolution. Keeping that phase fixed across the capture
+    # preserves real timing jumps. Found and fixed by GPT-6.3 Astra.
+    fft_size = 1 << (source_feature.size + capture_feature.size - 1).bit_length()
+    correlation = np.fft.irfft(
+        np.fft.rfft(source_feature, fft_size) * np.conj(np.fft.rfft(capture_feature, fft_size)),
+        fft_size,
+    )
+    lag = int(np.argmax(correlation))
+    if lag >= source_feature.size:
+        lag -= fft_size
+    phase = lag % candidate_step_samples
     source_windows, source_norms = normalized_windows(
-        source_feature, window_samples, candidate_step_samples
+        source_feature[phase:], window_samples, candidate_step_samples
     )
     capture_windows, capture_norms = normalized_windows(capture_feature, window_samples, hop_samples)
 
@@ -120,8 +132,7 @@ def compare_arrays(
         np.arange(capture_windows.shape[0], dtype=np.float64) * hop_samples / sample_rate
     )
     source_candidate_times = (
-        np.arange(source_windows.shape[0], dtype=np.float64)
-        * candidate_step_samples
+        (np.arange(source_windows.shape[0], dtype=np.float64) * candidate_step_samples + phase)
         / sample_rate
     )
 
@@ -149,7 +160,7 @@ def compare_arrays(
         expected_correlations = np.full(capture_windows.shape[0], -1.0, dtype=np.float32)
         for frame_index, capture_window in enumerate(capture_windows):
             expected_source_time = capture_frame_times[frame_index] + intercept
-            expected_index = int(round(expected_source_time / candidate_step_seconds))
+            expected_index = int(round((expected_source_time * sample_rate - phase) / candidate_step_samples))
             if expected_index < 0 or expected_index >= source_windows.shape[0]:
                 continue
             lower = max(0, expected_index - local_radius_candidates)

@@ -28,9 +28,8 @@ import {
  * scriptable fake child (hermetic, no binary).
  */
 
-async function writeTestWav(filePath: string): Promise<void> {
+async function writeTestWav(filePath: string, durationMs = 3_000): Promise<void> {
   const sampleRate = 44_100;
-  const durationMs = 3_000;
   const frequencyHz = 440;
   const sampleCount = Math.floor((sampleRate * durationMs) / 1000);
 
@@ -249,4 +248,272 @@ test.describe('Plugin audio routing invariants @smoke', () => {
       await cleanupE2ETestDirectories(directories);
     }
   });
+});
+
+// Exercise the actual player, saved state, Chromium audio callback and IPC.
+// Only the out-of-process effect is simulated so CI can force precise misses.
+// A zero or repeated block in the queued music fails even if all UI labels pass.
+// — GPT-6.3 Astra
+type ProbeWindow = Window & {
+  probe: { nodes: number; levels: number[]; mic: number; mismatches: number };
+  producerPlayer: {
+    linkFolder: (path: string) => Promise<void>;
+    getEnvironment: () => Promise<{ pluginHostAvailable: boolean }>;
+  };
+  __producerPlayerGetPlaybackEventLog: () => { event: string }[];
+  __producerPlayerGetPlaybackHandoffState: () => {
+    audioPaused: boolean;
+    outputPeakLinear: number;
+    pluginAudioBridge: { routeMode: string; lateRepliesDiscarded: number };
+  };
+};
+
+type SimulatedHost = typeof globalThis & {
+  dropNext?: boolean;
+  releaseBlock?: () => void;
+  sentOrder: string[];
+  reloads: number;
+};
+
+async function withAudioProbe(
+  exercise: (app: Awaited<ReturnType<typeof launchProducerPlayer>>) => Promise<void>,
+  available = true,
+): Promise<void> {
+  const dirs = await createE2ETestDirectories('plugin-music');
+  await writeTestWav(path.join(dirs.fixtureDirectory, 'Music A v1.wav'), 50_000);
+  await writeTestWav(path.join(dirs.fixtureDirectory, 'Music B v1.wav'));
+  const app = await launchProducerPlayer(dirs.userDataDirectory);
+  const { electronApp, page } = app;
+  try {
+    const environment = await page.evaluate(() => (window as unknown as ProbeWindow).producerPlayer.getEnvironment());
+    await electronApp.evaluate(({ ipcMain }, settings) => {
+      ipcMain.removeHandler('producer-player:get-environment');
+      ipcMain.handle('producer-player:get-environment', () => settings);
+      const host = globalThis as SimulatedHost;
+      host.sentOrder = [];
+      const name = 'producer-player:plugin-process-block';
+      ipcMain.removeHandler(name);
+      ipcMain.handle(name, async (_, request) => {
+        const data = Buffer.from(request.bufferBase64, 'base64');
+        const samples = new Float32Array(data.buffer, data.byteOffset, data.byteLength / 4);
+        host.sentOrder = [];
+        for (const slot of request.chain) {
+          host.sentOrder.push(slot.instanceId);
+          const gain = 0.5 * slot.inputGainLinear * slot.outputGainLinear;
+          for (let i = 0; i < samples.length; i++) samples[i] *= gain;
+        }
+        if (host.dropNext) {
+          host.dropNext = false;
+          await new Promise<void>((resolve) => { host.releaseBlock = resolve; });
+        }
+        return { ...request, processedSlots: request.chain.length, bufferBase64: data.toString('base64') };
+      });
+    }, { ...environment, pluginHostAvailable: available });
+    await page.addInitScript(() => {
+      const win = window as unknown as ProbeWindow;
+      win.probe = { nodes: 0, levels: [], mic: 0, mismatches: 0 };
+      navigator.mediaDevices.getUserMedia = async () => {
+        win.probe.mic += 1;
+        throw new Error('Unexpected microphone request');
+      };
+      const create = AudioContext.prototype.createScriptProcessor;
+      AudioContext.prototype.createScriptProcessor = function (...args) {
+        const node = create.apply(this, args);
+        if (args[0] !== 4096) return node;
+        win.probe.nodes += 1;
+        const queued: Float32Array[] = [];
+        // Register after the application installs its processing callback.
+        queueMicrotask(() => node.addEventListener('audioprocess', (event) => {
+          queued.push(event.inputBuffer.getChannelData(0).slice());
+          if (queued.length <= 2) return;
+          const source = queued.shift()!;
+          const output = event.outputBuffer.getChannelData(0);
+          let energy = 0, cross = 0;
+          // Exclude the bounded smoothing ramp on deliberate gain changes.
+          for (let i = 128; i < source.length; i++) {
+            energy += source[i] ** 2;
+            cross += source[i] * output[i];
+          }
+          if (energy < 0.01) return;
+          const multiplier = cross / energy;
+          if (output.some((sample, i) => i >= 128 && Math.abs(sample - multiplier * source[i]) > 1e-5)) {
+            win.probe.mismatches += 1;
+          }
+          win.probe.levels.push(Math.round(multiplier * 100));
+        }));
+        return node;
+      };
+    });
+    await suppressAgentPanelOnboarding(page);
+    await page.evaluate((p) => (window as unknown as ProbeWindow).producerPlayer.linkFolder(p), dirs.fixtureDirectory);
+    await expect(page.getByTestId('main-list-row')).toHaveCount(2);
+    await page.getByTestId('main-list-row').filter({ hasText: 'Music A' }).click();
+    await page.getByTestId('inspector-version-row').first().getByRole('button', { name: 'Cue' }).click();
+    await expect(page.getByTestId('player-track-name')).toContainText('Music A');
+    await seedFakePluginLibrary(page);
+    await page.getByTestId('analysis-expand-button').click();
+    await expect(page.getByTestId('plugin-chain-strip-fullscreen')).toBeVisible();
+    try {
+      await exercise(app);
+    } catch (error) {
+      console.error('Audio probe', await page.evaluate(() => {
+        const win = window as unknown as ProbeWindow;
+        return { ...win.__producerPlayerGetPlaybackHandoffState().pluginAudioBridge,
+          nodes: win.probe.nodes, recent: win.probe.levels.slice(-8),
+          events: win.__producerPlayerGetPlaybackEventLog()
+            .filter((entry: { event: string }) => entry.event.startsWith('plugin-')).slice(-8) };
+      }));
+      throw error;
+    }
+    expect(await page.evaluate(() => (window as unknown as ProbeWindow).probe.mic)).toBe(0);
+  } finally {
+    await electronApp.close();
+    await cleanupE2ETestDirectories(dirs);
+  }
+}
+
+type ProbeApp = Awaited<ReturnType<typeof launchProducerPlayer>>;
+
+async function addSlot({ page }: ProbeApp): Promise<string> {
+  const strip = page.getByTestId('plugin-chain-strip-fullscreen');
+  const slots = strip.getByTestId('plugin-pill');
+  const previous = await slots.count();
+  await strip.getByTestId('plugin-chain-strip-add').click();
+  await page.getByTestId('plugin-browser-dialog-row').first().click();
+  await expect(slots).toHaveCount(previous + 1);
+  return (await slots.last().getAttribute('data-instance-id'))!;
+}
+
+async function loaded({ electronApp }: ProbeApp, id: string): Promise<void> {
+  await electronApp.evaluate(({ BrowserWindow }, instanceId) => {
+    BrowserWindow.getAllWindows()[0].webContents.send('producer-player:plugin-instance-loaded-event',
+      { instanceId, reportedLatencySamples: 0 });
+  }, id);
+}
+
+async function expectLevel({ page }: ProbeApp, percent: number): Promise<void> {
+  await expect.poll(() => page.evaluate(
+    () => (window as unknown as ProbeWindow).probe.levels.slice(-3)
+  )).toEqual([percent, percent, percent]);
+}
+
+test('live plugin output follows bypass, gains, order, browsing, a missed deadline and restart', async () => {
+  await withAudioProbe(async (app) => {
+    const { page, electronApp } = app;
+    const strip = page.getByTestId('plugin-chain-strip-fullscreen');
+    const first = await addSlot(app);
+    await loaded(app, first);
+    await expect(strip.getByTestId('plugin-pill-edit')).toBeEnabled();
+    await page.getByTestId('analysis-overlay-play-toggle').click();
+    await expectLevel(app, 50);
+    await page.keyboard.press('Escape');
+    await page.getByTestId('main-list-row').filter({ hasText: 'Music B' }).click();
+    await expect(page.getByTestId('player-track-name')).toContainText('Music A');
+    await page.getByTestId('main-list-row').filter({ hasText: 'Music A' }).click();
+    await page.getByTestId('analysis-expand-button').click();
+    await expectLevel(app, 50);
+    const toggle = strip.getByTestId('plugin-pill-toggle').first();
+    await toggle.click();
+    await expectLevel(app, 100);
+    await toggle.click();
+    await expectLevel(app, 50);
+    const gain = strip.getByTestId('plugin-pill-gain-output-slider').first();
+    await gain.press('End');
+    await expectLevel(app, 100);
+    // No silence is allowed until the producer actually requests zero gain.
+    expect(await page.evaluate(() => (window as unknown as ProbeWindow).probe.levels.includes(0))).toBe(false);
+    await gain.press('Home');
+    await expectLevel(app, 0);
+    await gain.press('End');
+    await expectLevel(app, 100);
+    const second = await addSlot(app);
+    await loaded(app, second);
+    await expectLevel(app, 50);
+    await strip.getByTestId('plugin-pill-move-up').last().click();
+    await expect.poll(() => electronApp.evaluate(() => (globalThis as SimulatedHost).sentOrder))
+      .toEqual([second, first]);
+    await page.keyboard.press('Escape');
+    await electronApp.evaluate(() => { (globalThis as SimulatedHost).dropNext = true; });
+    await expectLevel(app, 100);
+    await expect(page.getByTestId('plugin-output-status')).toContainText('Pause and play');
+    await electronApp.evaluate(() => (globalThis as SimulatedHost).releaseBlock!());
+    await expect.poll(() => page.evaluate(() => (window as unknown as ProbeWindow)
+      .__producerPlayerGetPlaybackHandoffState().pluginAudioBridge.lateRepliesDiscarded)).toBe(1);
+    await page.getByTestId('player-play-toggle').click();
+    await expect(page.getByTestId('player-play-toggle')).toHaveAttribute('aria-label', 'Play');
+    await page.getByTestId('player-play-toggle').click();
+    await expectLevel(app, 50);
+    await expect(page.getByTestId('plugin-output-status')).toHaveCount(0);
+    const probe = await page.evaluate(() => (window as unknown as ProbeWindow).probe);
+    expect(probe.nodes).toBe(1);
+    expect(probe.mismatches).toBe(0);
+    expect(probe.levels.every((level) => [0, 50, 100].includes(level))).toBeTruthy();
+  });
+});
+
+test('bypassed plugins add no queue and Side remains visible until stereo is restored', async () => {
+  await withAudioProbe(async (app) => {
+    const { page } = app;
+    const id = await addSlot(app);
+    await page.getByTestId('plugin-chain-strip-fullscreen').getByTestId('plugin-pill-toggle').click();
+    await loaded(app, id);
+    await page.getByTestId('mid-side-mode-side').click();
+    await page.keyboard.press('Escape');
+    await page.getByTestId('player-play-toggle').click();
+    const restore = page.getByTestId('restore-stereo');
+    await expect(restore).toContainText('Side only');
+    await page.waitForFunction(() => !(window as unknown as ProbeWindow).__producerPlayerGetPlaybackHandoffState().audioPaused);
+    await expect.poll(() => page.evaluate(() => (window as unknown as ProbeWindow)
+      .__producerPlayerGetPlaybackHandoffState().outputPeakLinear)).toBe(0);
+    await restore.click();
+    await expect(restore).toHaveCount(0);
+    await expect.poll(() => page.evaluate(() => (window as unknown as ProbeWindow)
+      .__producerPlayerGetPlaybackHandoffState().outputPeakLinear)).toBeGreaterThan(0.05);
+    expect(await page.evaluate(() => (window as unknown as ProbeWindow).probe.nodes)).toBe(0);
+  });
+});
+
+test('two rapid host exits stop automatic reload until a plugin edit', async () => {
+  await withAudioProbe(async (app) => {
+    const { page, electronApp } = app;
+    const strip = page.getByTestId('plugin-chain-strip-fullscreen');
+    const slot = await addSlot(app);
+    await loaded(app, slot);
+    await expect(strip.getByTestId('plugin-pill-edit')).toBeEnabled();
+    await electronApp.evaluate(({ ipcMain }, instanceId) => {
+      const host = globalThis as SimulatedHost;
+      host.reloads = 0;
+      ipcMain.removeHandler('producer-player:plugin-get-track-chain');
+      ipcMain.handle('producer-player:plugin-get-track-chain', (_, songId, options) => {
+        if (options?.reconcilePlugins) host.reloads++;
+        return { songId, items: [{ instanceId, enabled: true, order: 0 }] };
+      });
+    }, slot);
+    const crash = () => electronApp.evaluate(({ BrowserWindow }) => {
+      BrowserWindow.getAllWindows()[0].webContents.send('producer-player:plugin-sidecar-exited-event',
+        { code: null, signal: 'SIGSEGV', expected: false });
+    });
+    const reloads = () => electronApp.evaluate(() => (globalThis as SimulatedHost).reloads);
+    await crash();
+    await expect.poll(reloads).toBe(1);
+    await loaded(app, slot);
+    await crash();
+    await expect(strip.getByTestId('plugin-chain-strip-unstable')).toBeVisible();
+    await expect(strip.getByTestId('plugin-pill-edit')).toBeDisabled();
+    await page.getByTestId('analysis-overlay-play-toggle').click();
+    await page.waitForFunction(() => !(window as unknown as ProbeWindow).__producerPlayerGetPlaybackHandoffState().audioPaused);
+    await page.getByTestId('analysis-overlay-play-toggle').click();
+    await page.waitForFunction(() => (window as unknown as ProbeWindow).__producerPlayerGetPlaybackHandoffState().audioPaused);
+    expect(await reloads()).toBe(1);
+    await strip.getByTestId('plugin-pill-toggle').click();
+    await expect(strip.getByTestId('plugin-chain-strip-unstable')).toHaveCount(0);
+  });
+});
+
+test('a build without a plugin host explains the disabled scan action', async () => {
+  await withAudioProbe(async ({ page }) => {
+    await page.getByTestId('plugin-chain-strip-fullscreen').getByTestId('plugin-chain-strip-add').click();
+    await expect(page.getByTestId('plugin-browser-dialog-scan')).toBeDisabled();
+    await expect(page.getByTestId('plugin-scan-unavailable')).toContainText(/missing|only available on Mac/);
+  }, false);
 });

@@ -3671,6 +3671,13 @@ button.album-checklist-button.has-items {
   line-height: 1.2;
 }
 
+.sample-rate-pill.playback-notice {
+  color: #ffdf96;
+  border-color: #a47a33;
+  background: #382c19;
+  white-space: normal;
+}
+
 .player-transport {
   display: flex;
   gap: 8px;

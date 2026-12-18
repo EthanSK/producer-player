@@ -24,6 +24,16 @@ Each entry looks like:
 (newest first)
 
 ---
+**Date:** 2026-12-18T19:26:30Z
+**Trigger:** 3.357 clean album playback
+**Symptom:** A fully preloaded album could pass the autoplay timing test while adding 18.7 to 37.3 ms of silence at each join.
+**Root cause:** Preloading the next file still left the renderer waiting for the end event to start it. Scheduling a manual start at the current time could miss one render block and overlap the first join.
+**Fix:** In apps/renderer/src/albumTransport.ts, start manual playback slightly ahead on the audio clock, then schedule the next eligible buffer at the exact frame boundary. Keep queue selection in App.tsx, discard obsolete starts when state changes and retain streaming for unprepared files.
+**Commit:** 9725f7b3 and 6d87f36f
+**Guard:** The clean album test in gapless-playback-performance.spec.ts compares both channels after volume with every authored frame, including deliberate silence. albumTransport.test.ts covers delayed starts, seek, repeat, cancellation and stale exports.
+---
+
+---
 **Date:** 2026-11-17
 **Symptom:** A desktop Codex model can be missing from the standalone CLI even when both are installed on the same Mac.
 **Root cause:** The Homebrew 0.145.0 binary listed two older models, while the current desktop launcher listed eight, including GPT-6.2 Sol.

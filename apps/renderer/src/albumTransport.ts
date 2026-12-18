@@ -50,7 +50,8 @@ export class AlbumTransport extends EventTarget {
     if (!this.current) return this.media.currentTime;
     if (!this.voice) return this.position;
     const { sampleRate, length } = this.current.buffer;
-    const elapsed = Math.max(0, Math.round((this.voice.node.context.currentTime - this.voice.start) * sampleRate));
+    const elapsed = Math.max(Math.round(this.position * sampleRate),
+      Math.round((this.voice.node.context.currentTime - this.voice.start) * sampleRate));
     return (this.repeating ? elapsed % length : Math.min(elapsed, length)) / sampleRate;
   }
 
@@ -70,11 +71,20 @@ export class AlbumTransport extends EventTarget {
 
   setRepeatOne(repeat: boolean): void {
     if (this.repeating === repeat) return;
-    const time = this.currentTime;
     this.repeating = repeat;
     if (this.voice) {
       this.voice.node.loop = repeat;
-      this.voice.start = this.voice.node.context.currentTime - time;
+      if (!repeat) {
+        // Leave the clock anchored to the actual start, even during the
+        // short lead before the first sample. Only skip whole loops. — GPT-6.3 Astra
+        const { sampleRate, length } = this.voice.clip.buffer;
+        const elapsed = Math.round((this.voice.node.context.currentTime - this.voice.start) * sampleRate);
+        const loops = Math.floor(elapsed / length);
+        if (loops > 0) {
+          this.voice.start += loops * length / sampleRate;
+          this.position = 0;
+        }
+      }
       this.scheduleNext();
     }
   }
@@ -159,7 +169,7 @@ export class AlbumTransport extends EventTarget {
 
   private begin(): void {
     if (!this.current || !this.output) return;
-    this.voice = this.start(this.current, this.output.context.currentTime, this.position);
+    this.voice = this.start(this.current, null, this.position);
     this.scheduleNext();
     this.trackPosition();
   }
@@ -169,12 +179,18 @@ export class AlbumTransport extends EventTarget {
     this.ticker = setInterval(() => this.emit('timeupdate'), 250);
   }
 
-  private start(clip: Clip, when: number, offset = 0): Voice {
+  private start(clip: Clip, scheduled: number | null, offset = 0): Voice {
     const output = this.output!;
     const node = output.context.createBufferSource();
     node.buffer = clip.buffer;
     node.loop = this.repeating;
     node.connect(output);
+    // The render thread can advance a block between reading currentTime
+    // and starting a node. Give manual play, resume and seek 10 ms of lead
+    // after connecting. Subsequent songs keep their exact sample boundary.
+    // Found and fixed by GPT-6.3 Astra. — GPT-6.3 Astra
+    const rate = output.context.sampleRate;
+    const when = scheduled ?? (Math.round(output.context.currentTime * rate) + Math.ceil(rate * 0.01)) / rate;
     const voice = { node, start: when - offset, clip, finished: false };
     node.onended = () => {
       node.disconnect();
